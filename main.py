@@ -252,23 +252,6 @@ CATALOG = {
     "KW": ("🇰🇼", "Кувейт", "+965", 500, 510, 535, "KW"),
 }
 
-# =========================================================
-# КЕЙСЫ (случайная страна из набора за фиксированную цену)
-# Формат: "код": (эмодзи, название, цена, [ключи стран из CATALOG])
-# =========================================================
-
-CASES = {
-    # (эмодзи, название, цена, [(ключ_страны, вес), ...])
-    "small": ("📦", "Маленький", 50, [("MM", 1), ("CL", 1), ("US", 1)]),
-    "medium": ("🎁", "Средний", 75, [
-        ("CM", 1), ("CA", 1), ("ID", 1), ("BD", 1), ("GB", 1),
-        ("TH", 1), ("BR", 1), ("UZ", 1), ("DZ", 1), ("IR", 1), ("CU", 1),
-    ]),
-    "big": ("💎", "Большой", 175, [
-        ("CZ", 47), ("JP", 47), ("RU", 1),
-    ]),
-}
-
 # Страны, которых нет в обычном каталоге и которые можно получить
 # только как приз из кейса (не продаются напрямую).
 CASE_ONLY_COUNTRIES = {
@@ -437,15 +420,6 @@ cur.execute("""CREATE TABLE IF NOT EXISTS support_messages (
     is_read INTEGER DEFAULT 0
 )""")
 cur.execute("CREATE INDEX IF NOT EXISTS idx_support_user_id ON support_messages(user_id,id)")
-cur.execute("""CREATE TABLE IF NOT EXISTS support_tickets (
-    user_id INTEGER PRIMARY KEY,
-    status TEXT NOT NULL DEFAULT 'open',
-    created INTEGER NOT NULL,
-    updated INTEGER NOT NULL
-)""")
-cur.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status,updated)")
-cur.execute("""INSERT OR IGNORE INTO support_tickets(user_id,status,created,updated)
-              SELECT user_id,'open',MIN(created),MAX(created) FROM support_messages GROUP BY user_id""")
 # Для старых пользователей дата регистрации в боте неизвестна: используем самое раннее
 # сохранившееся действие (заказ/платёж), а если его нет — дату первого запуска новой версии.
 cur.execute("""UPDATE users SET created_at=COALESCE(
@@ -463,8 +437,6 @@ admin_state = {}
 transfer_state = {}
 review_state = {}
 search_state = {}
-support_user_state = {}
-support_admin_state = {}
 
 # =========================================================
 # DB HELPERS
@@ -741,7 +713,6 @@ def main_menu():
         _custom_emoji_button("Баланс", "balance", "6082571236221655509"),
         _custom_emoji_button("Заказы", "orders", "6082281261504666830"),
     )
-    kb.row(types.InlineKeyboardButton("🎰 Mystery Box", callback_data="cases_menu"))
     kb.row(types.InlineKeyboardButton("🎟 Промокод", callback_data="promo_enter"))
     kb.row(
         _custom_emoji_button("Поддержка", "support", "5776159202649051327")
@@ -764,7 +735,6 @@ def admin_menu():
     kb.row(types.InlineKeyboardButton("💳 Баланс лзт", callback_data="lzt_balance"))
     kb.row(types.InlineKeyboardButton("🎟 Промокоды", callback_data="admin_promos"))
     kb.row(types.InlineKeyboardButton("🛠 Сбои покупок", callback_data="admin_failures"))
-    kb.row(types.InlineKeyboardButton("🎫 Тикеты поддержки", callback_data="support_tickets"))
     kb.row(types.InlineKeyboardButton("👮 Модераторы", callback_data="admin_moderators"))
     kb.row(types.InlineKeyboardButton("📱 Изменить каталог", callback_data="admin_catalog_edit"))
     kb.row(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
@@ -857,22 +827,6 @@ def search_results_keyboard(matches):
     kb.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
     return kb
 
-def cases_keyboard():
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    for key, (emoji, name, price, prizes) in CASES.items():
-        kb.add(types.InlineKeyboardButton(
-            f"{emoji} {name}  •  {price} ₽", callback_data=f"case_open:{key}"
-        ))
-    kb.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-    return kb
-
-def _case_countries_text(case_key):
-    _, _, _, prizes = CASES[case_key]
-    lines = []
-    for country_key, weight in prizes:
-        flag, name, *_ = get_country_info(country_key)
-        lines.append(f"{flag} {name}")
-    return "\n".join(lines)
 
 # =========================================================
 # СТАРТ
@@ -1300,167 +1254,6 @@ def _process_lolz_purchase(user_id, chat_id, message_id, country_key):
     except:
         pass
 
-# =========================================================
-# КЕЙСЫ
-# =========================================================
-
-@bot.callback_query_handler(func=lambda call: call.data == "cases_menu")
-def cases_menu(call):
-    try:
-        bot.delete_message(call.message.chat.id, call.message.message_id)
-    except Exception:
-        pass
-    bot.send_message(
-        call.message.chat.id,
-        "🎰 <b>Mystery Box</b>\n\n"
-        "Оплачиваете фиксированную цену и получаете случайный Telegram-аккаунт "
-        "из набора стран, привязанного к Mystery Box.\n\n"
-        "Выберите Mystery Box:",
-        reply_markup=cases_keyboard()
-    )
-    bot.answer_callback_query(call.id)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("case_open:"))
-def case_open(call):
-    key = call.data.split(":", 1)[1]
-    if key not in CASES:
-        bot.answer_callback_query(call.id, "❌ Mystery Box не найден", show_alert=True)
-        return
-    emoji, name, price, prizes = CASES[key]
-    bal = get_balance(call.from_user.id)
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton(f"✅ Открыть за {price} ₽", callback_data=f"case_confirm:{key}"))
-    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="cases_menu"))
-    bot.edit_message_text(
-        f"{emoji} <b>Mystery Box «{name}»</b>\n\n"
-        f"🎲 Возможные призы:\n{_case_countries_text(key)}\n\n"
-        f"╰━━━━━━━━━━━━━━━━━━╯\n"
-        f"💰 Цена: <b>{price} ₽</b>\n"
-        f"💳 Баланс: <b>{bal:.2f} ₽</b>",
-        call.message.chat.id, call.message.message_id,
-        reply_markup=kb
-    )
-    bot.answer_callback_query(call.id)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("case_confirm:"))
-def case_confirm(call):
-    key = call.data.split(":", 1)[1]
-    if key not in CASES:
-        bot.answer_callback_query(call.id, "❌ Mystery Box не найден", show_alert=True)
-        return
-
-    emoji, name, price, prizes = CASES[key]
-    user_id = call.from_user.id
-    bal = get_balance(user_id)
-
-    if bal < price:
-        need = price - bal
-        kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton("💰 Пополнить баланс", callback_data="deposit"))
-        kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="cases_menu"))
-        bot.edit_message_text(
-            f"❌ <b>Недостаточно средств</b>\n\n"
-            f"💰 Цена: <b>{price} ₽</b>\n"
-            f"💳 Баланс: <b>{bal:.2f} ₽</b>\n"
-            f"Не хватает: <b>{need:.2f} ₽</b>",
-            call.message.chat.id, call.message.message_id, reply_markup=kb
-        )
-        return
-
-    bot.edit_message_text(
-        "🎰 <b>Открываем Mystery Box...</b>",
-        call.message.chat.id, call.message.message_id
-    )
-    bot.answer_callback_query(call.id)
-
-    try:
-        _process_case_purchase(user_id, call.message.chat.id, call.message.message_id, key)
-    except Exception as e:
-        logger.error(f"case open error: {e}")
-        kb_back = types.InlineKeyboardMarkup()
-        kb_back.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-        try:
-            bot.send_message(user_id,
-                "❌ Ошибка при открытии Mystery Box. Деньги не списаны. Попробуйте позже.",
-                reply_markup=kb_back)
-        except:
-            pass
-
-def _process_case_purchase(user_id, chat_id, message_id, case_key):
-    """Открытие кейса: списывает цену, выбирает случайный приз (с учётом весов) и
-    ставит заказ в очередь на ручную выдачу администратором (без автовыдачи)."""
-    case_emoji, case_name, case_price, prizes = CASES[case_key]
-    countries = [c for c, w in prizes]
-    weights = [w for c, w in prizes]
-    country_key = random.choices(countries, weights=weights, k=1)[0]
-    flag, name, prefix, pmin, pmax, our_price, lolz_country = get_country_info(country_key)
-
-    kb_home = types.InlineKeyboardMarkup()
-    kb_home.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-
-    def send_err(text):
-        try:
-            bot.send_message(chat_id, text, reply_markup=kb_home)
-        except:
-            pass
-
-    # Списываем баланс и создаём заказ, ожидающий ручной выдачи
-    with db_lock:
-        cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?",
-                    (case_price, user_id, case_price))
-        if cur.rowcount != 1:
-            conn.rollback()
-            send_err("❌ Недостаточно средств или ошибка списания.")
-            return
-        cur.execute("""INSERT INTO orders
-            (user_id, product_id, item_id, price, status, created, country_key, lolz_item_id, phone)
-            VALUES (?, 0, 0, ?, 'pending', ?, ?, '', '')""",
-            (user_id, case_price, int(time.time()), country_key))
-        order_id = cur.lastrowid
-        conn.commit()
-
-    kb_result = types.InlineKeyboardMarkup()
-    kb_result.add(types.InlineKeyboardButton("📋 Мои заказы", callback_data="orders"))
-    kb_result.add(types.InlineKeyboardButton("🆘 Поддержка", callback_data="support"))
-    kb_result.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-
-    new_bal = get_balance(user_id)
-    try:
-        anim = bot.send_message(chat_id, f"{case_emoji} <b>Открываем Mystery Box «{case_name}»...</b>")
-        time.sleep(0.8)
-        bot.edit_message_text(
-            "🎉 <b>Приз выпал!</b>",
-            chat_id, anim.message_id
-        )
-        time.sleep(0.5)
-        bot.delete_message(chat_id, anim.message_id)
-    except Exception:
-        pass
-
-    bot.send_message(
-        chat_id,
-        f"🎁 <b>Mystery Box «{case_name}» открыт!</b>\n\n"
-        f"🌍 Приз: <b>{flag} {name}</b>\n"
-        f"📦 Заказ: <b>#{order_id}</b>\n\n"
-        f"💸 Потрачено: <b>{case_price} ₽</b>\n"
-        f"💳 Остаток: <b>{new_bal:.2f} ₽</b>\n\n"
-        f"⏳ Аккаунт выдаст администратор вручную, ожидайте.",
-        reply_markup=kb_result
-    )
-
-    # Уведомление админу о призе из кейса — для ручной выдачи
-    try:
-        username = f"@{bot.get_chat(user_id).username}" if bot.get_chat(user_id).username else f"ID {user_id}"
-        bot.send_message(
-            ADMIN_ID,
-            f"🎰 <b>Призы рандом · Mystery Box «{case_name}» #{order_id}</b>\n\n"
-            f"👤 {username} (ID {user_id})\n"
-            f"🌍 Выпало: {flag} {name}\n"
-            f"💰 Оплачено: {case_price} ₽\n\n"
-            f"⚠️ Требуется ручная выдача аккаунта."
-        )
-    except:
-        pass
 
 # =========================================================
 # SMS КОД
@@ -2417,215 +2210,12 @@ def transfer_receive(m):
 
 @bot.callback_query_handler(func=lambda call: call.data == "support")
 def support(call):
-    user_id = call.from_user.id
     bot.answer_callback_query(call.id)
-    with db_lock:
-        cur.execute("SELECT status FROM support_tickets WHERE user_id=?", (user_id,))
-        ticket = cur.fetchone()
-        cur.execute("SELECT COUNT(*) FROM support_messages WHERE user_id=?", (user_id,))
-        has_history = cur.fetchone()[0] > 0
-    if ticket and ticket[0] == "open":
-        support_user_state[user_id] = True
-        status_text = "Ваше обращение уже открыто. Напишите сообщение — оно попадёт в эту переписку."
-    else:
-        status_text = "Опишите вопрос одним сообщением. После отправки откроется обращение, и поддержка сможет ответить прямо здесь."
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    if ticket and ticket[0] == "open":
-        kb.add(types.InlineKeyboardButton("🔒 Закрыть обращение", callback_data="support_user_close"))
-    else:
-        kb.add(types.InlineKeyboardButton("✉️ Написать в поддержку", callback_data="support_user_new"))
+    kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="home"))
     bot.send_message(call.message.chat.id,
-        "🎫 <b>Тикеты поддержки</b>\n\n" + status_text +
-        ("\n\nИстория переписки сохранена." if has_history else ""),
+        f"🆘 <b>Поддержка</b>\n\nПо вопросам обращайтесь: {ADMIN_USERNAME}",
         reply_markup=kb)
-
-@bot.callback_query_handler(func=lambda call: call.data == "support_user_new")
-def support_user_new(call):
-    user_id = call.from_user.id
-    with db_lock:
-        cur.execute("SELECT status FROM support_tickets WHERE user_id=?", (user_id,))
-        row = cur.fetchone()
-        if row and row[0] == "open":
-            pass
-        else:
-            now = int(time.time())
-            cur.execute("INSERT INTO support_tickets(user_id,status,created,updated) VALUES(?,?,?,?) "
-                        "ON CONFLICT(user_id) DO UPDATE SET status='open',created=excluded.created,updated=excluded.updated",
-                        (user_id, "open", now, now))
-            conn.commit()
-    support_user_state[user_id] = True
-    bot.answer_callback_query(call.id)
-    bot.send_message(call.message.chat.id,
-        "✉️ <b>Обращение открыто!</b>\n\nНапишите ваш вопрос следующим сообщением.\n"
-        "Можно отправлять несколько сообщений. Для завершения нажмите «Закрыть обращение».",
-        reply_markup=types.InlineKeyboardMarkup().add(
-            types.InlineKeyboardButton("🔒 Закрыть обращение", callback_data="support_user_close")))
-
-@bot.callback_query_handler(func=lambda call: call.data == "support_user_close")
-def support_user_close(call):
-    user_id = call.from_user.id
-    support_user_state.pop(user_id, None)
-    with db_lock:
-        cur.execute("UPDATE support_tickets SET status='closed',updated=? WHERE user_id=?", (int(time.time()), user_id))
-        conn.commit()
-    bot.answer_callback_query(call.id, "Обращение закрыто")
-    bot.send_message(call.message.chat.id, "🔒 <b>Обращение закрыто.</b> Если понадобится помощь, можно открыть новое через меню поддержки.", reply_markup=main_menu())
-
-@bot.message_handler(func=lambda m: m.from_user and m.from_user.id in support_user_state and bool(m.text))
-def support_user_message(message):
-    user_id = message.from_user.id
-    body = message.text.strip()
-    if body.upper() in ("ОТМЕНА", "/CANCEL"):
-        support_user_state.pop(user_id, None)
-        bot.send_message(message.chat.id, "Отправка отменена.", reply_markup=main_menu())
-        return
-    if not body or len(body) > 2000:
-        bot.reply_to(message, "Сообщение должно содержать от 1 до 2000 символов.")
-        return
-    now = int(time.time())
-    with db_lock:
-        cur.execute("SELECT status FROM support_tickets WHERE user_id=?", (user_id,))
-        row = cur.fetchone()
-        if not row or row[0] != "open":
-            cur.execute("INSERT INTO support_tickets(user_id,status,created,updated) VALUES(?,?,?,?) "
-                        "ON CONFLICT(user_id) DO UPDATE SET status='open',created=excluded.created,updated=excluded.updated",
-                        (user_id, "open", now, now))
-        cur.execute("INSERT INTO support_messages(user_id,sender,message,created,is_read) VALUES(?,?,?,?,0)",
-                    (user_id, "user", body, now))
-        cur.execute("UPDATE support_tickets SET updated=? WHERE user_id=?", (now, user_id))
-        conn.commit()
-    kb = types.InlineKeyboardMarkup(row_width=2)
-    kb.add(types.InlineKeyboardButton("↩️ Ответить", callback_data=f"support_reply:{user_id}"),
-           types.InlineKeyboardButton("🔒 Закрыть", callback_data=f"support_close:{user_id}"))
-    try:
-        chat = bot.get_chat(user_id)
-        uname = f"@{chat.username}" if chat.username else "без username"
-        who = f"{html.escape(chat.first_name or '')} {html.escape(chat.last_name or '')}".strip()
-    except Exception:
-        uname, who = "", ""
-    notice = (f"🎫 <b>Новое сообщение в тикете</b>\n👤 {who} {uname}\n"
-              f"🆔 <code>{user_id}</code>\n\n{html.escape(body[:3000])}")
-    recipients = {ADMIN_ID}
-    recipients.update(u for u, _ in get_moderators())
-    for recipient in recipients:
-        try:
-            bot.send_message(recipient, notice, reply_markup=kb)
-        except Exception as e:
-            logger.warning("Не удалось уведомить поддержку %s: %s", recipient, e)
-    bot.reply_to(message, "✅ Сообщение отправлено в поддержку. Ответ придёт сюда в бот.")
-
-@bot.callback_query_handler(func=lambda call: call.data == "support_tickets")
-def support_tickets(call):
-    uid = call.from_user.id
-    if uid != ADMIN_ID and not is_moderator(uid):
-        bot.answer_callback_query(call.id, "⛔ Доступ запрещён", show_alert=True)
-        return
-    with db_lock:
-        cur.execute("""SELECT t.user_id,t.status,t.updated,
-                    (SELECT message FROM support_messages m WHERE m.user_id=t.user_id ORDER BY id DESC LIMIT 1),
-                    (SELECT COUNT(*) FROM support_messages m WHERE m.user_id=t.user_id AND m.sender='user' AND m.is_read=0)
-                    FROM support_tickets t ORDER BY CASE t.status WHEN 'open' THEN 0 ELSE 1 END,t.updated DESC LIMIT 50""")
-        rows = cur.fetchall()
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    for user_id, status, updated, last_message, unread in rows:
-        preview = (last_message or "Нет сообщений").replace("\n", " ")[:35]
-        label = f"{'🟢' if status == 'open' else '⚪'} {user_id} · {preview}"
-        kb.add(types.InlineKeyboardButton(label, callback_data=f"support_thread:{user_id}"))
-    kb.add(types.InlineKeyboardButton("🔄 Обновить", callback_data="support_tickets"))
-    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="moderator_panel" if uid != ADMIN_ID else "admin_panel"))
-    bot.answer_callback_query(call.id)
-    text = "🎫 <b>Тикеты поддержки</b>\n\n" + ("Выберите обращение:" if rows else "Пока нет обращений.")
-    _admin_edit(call, text, kb)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("support_thread:"))
-def support_thread(call):
-    uid = call.from_user.id
-    if uid != ADMIN_ID and not is_moderator(uid):
-        bot.answer_callback_query(call.id, "⛔ Доступ запрещён", show_alert=True)
-        return
-    user_id = int(call.data.split(":", 1)[1])
-    with db_lock:
-        cur.execute("SELECT status FROM support_tickets WHERE user_id=?", (user_id,))
-        ticket = cur.fetchone()
-        cur.execute("SELECT sender,message,created FROM support_messages WHERE user_id=? ORDER BY id DESC LIMIT 12", (user_id,))
-        rows = cur.fetchall()[::-1]
-        cur.execute("UPDATE support_messages SET is_read=1 WHERE user_id=? AND sender='user'", (user_id,))
-        conn.commit()
-    if not ticket:
-        bot.answer_callback_query(call.id, "Обращение не найдено", show_alert=True)
-        return
-    lines = [f"🎫 <b>Тикет пользователя {user_id}</b> · {'🟢 открыт' if ticket[0]=='open' else '⚪ закрыт'}", ""]
-    for sender, msg, created in rows:
-        prefix = "👤 Пользователь" if sender == "user" else "🛠 Поддержка"
-        lines.append(f"<b>{prefix}:</b> {html.escape(msg[:1200])}")
-    kb = types.InlineKeyboardMarkup(row_width=2)
-    kb.add(types.InlineKeyboardButton("↩️ Ответить", callback_data=f"support_reply:{user_id}"))
-    if ticket[0] == "open":
-        kb.add(types.InlineKeyboardButton("🔒 Закрыть", callback_data=f"support_close:{user_id}"))
-    else:
-        kb.add(types.InlineKeyboardButton("🔓 Открыть", callback_data=f"support_reopen:{user_id}"))
-    kb.add(types.InlineKeyboardButton("◀️ Все тикеты", callback_data="support_tickets"))
-    bot.answer_callback_query(call.id)
-    bot.send_message(call.message.chat.id, "\n".join(lines), reply_markup=kb)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("support_reply:"))
-def support_reply_start(call):
-    uid = call.from_user.id
-    if uid != ADMIN_ID and not is_moderator(uid):
-        bot.answer_callback_query(call.id, "⛔ Доступ запрещён", show_alert=True)
-        return
-    user_id = int(call.data.split(":", 1)[1])
-    support_admin_state[uid] = user_id
-    bot.answer_callback_query(call.id)
-    bot.send_message(call.message.chat.id, f"✍️ Напишите ответ пользователю <code>{user_id}</code>.\nДля отмены: /cancel")
-
-@bot.message_handler(func=lambda m: m.from_user and m.from_user.id in support_admin_state and bool(m.text))
-def support_admin_reply(message):
-    uid = message.from_user.id
-    user_id = support_admin_state.get(uid)
-    body = message.text.strip()
-    if body.lower() == "/cancel":
-        support_admin_state.pop(uid, None)
-        bot.reply_to(message, "Ответ отменён.")
-        return
-    if not body or len(body) > 2000:
-        bot.reply_to(message, "Ответ должен содержать от 1 до 2000 символов.")
-        return
-    now = int(time.time())
-    with db_lock:
-        cur.execute("INSERT INTO support_messages(user_id,sender,message,created,is_read) VALUES(?,?,?,?,1)",
-                    (user_id, "admin", body, now))
-        cur.execute("UPDATE support_tickets SET updated=? WHERE user_id=?", (now, user_id))
-        conn.commit()
-    support_admin_state.pop(uid, None)
-    try:
-        bot.send_message(user_id, "💬 <b>Ответ поддержки:</b>\n\n" + html.escape(body))
-    except Exception as e:
-        logger.warning("Не удалось отправить ответ пользователю %s: %s", user_id, e)
-    bot.reply_to(message, f"✅ Ответ отправлен пользователю <code>{user_id}</code>.")
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith(("support_close:", "support_reopen:")))
-def support_ticket_status(call):
-    uid = call.from_user.id
-    if uid != ADMIN_ID and not is_moderator(uid):
-        bot.answer_callback_query(call.id, "⛔ Доступ запрещён", show_alert=True)
-        return
-    action, raw_user = call.data.split(":", 1)
-    user_id = int(raw_user)
-    status = "closed" if action == "support_close" else "open"
-    with db_lock:
-        cur.execute("UPDATE support_tickets SET status=?,updated=? WHERE user_id=?", (status, int(time.time()), user_id))
-        conn.commit()
-    bot.answer_callback_query(call.id, "Тикет закрыт" if status == "closed" else "Тикет открыт")
-    try:
-        bot.send_message(user_id, "🔒 Поддержка закрыла ваше обращение." if status == "closed" else "🔓 Ваше обращение снова открыто. Можете написать сюда.")
-    except Exception:
-        pass
-    if status == "closed":
-        support_user_state.pop(user_id, None)
-    else:
-        support_user_state[user_id] = True
 
 # =========================================================
 # НАВИГАЦИЯ АДМИН-ПАНЕЛИ
@@ -2639,7 +2229,6 @@ def admin_back_keyboard():
 
 def moderator_back_keyboard():
     kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(types.InlineKeyboardButton("🎫 Тикеты поддержки", callback_data="support_tickets"))
     kb.add(types.InlineKeyboardButton("📱 Каталог аккаунтов", callback_data="tg_accounts"))
     kb.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
     return kb
@@ -2703,38 +2292,15 @@ def admin_panel(call):
 # =========================================================
 
 def _parse_catalog_payload(raw_text):
-    """Разбирает каталог из Python-словаря или TXT-строк CODE|FLAG|NAME|PREFIX|MIN|MAX|PRICE|LZT."""
+    """Безопасно разбирает только литерал словаря, без выполнения Python-кода."""
     source = (raw_text or "").strip()
-    if not source:
-        raise ValueError("Файл каталога пуст.")
-
-    # Поддержка обычного TXT: одна страна на строку, 8 полей через |.
-    # Эмодзи-флаги остаются обычным текстом и не передаются в ast.literal_eval.
-    if "|" in source and not source.lstrip().startswith(("{", "CATALOG", "```")):
-        parsed = {}
-        for line_no, line in enumerate(source.splitlines(), 1):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = [part.strip() for part in line.split("|")]
-            if len(parts) != 8:
-                raise ValueError(
-                    f"Строка {line_no}: ожидалось 8 полей через | "
-                    "(CODE|FLAG|NAME|PREFIX|MIN|MAX|PRICE|LZT)."
-                )
-            code, flag, name, prefix, pmin, pmax, price, lzt_country = parts
-            code = code.upper()
-            if code in parsed:
-                raise ValueError(f"Строка {line_no}: код страны {code} повторяется.")
-            parsed[code] = (flag, name, prefix, pmin, pmax, price, lzt_country)
-    else:
-        source = re.sub(r"^```(?:python)?\\s*", "", source, flags=re.IGNORECASE)
-        source = re.sub(r"\\s*```$", "", source)
-        source = re.sub(r"^\\s*CATALOG\\s*=\\s*", "", source, count=1)
-        parsed = ast.literal_eval(source)
+    source = re.sub(r"^```(?:python)?\s*", "", source, flags=re.IGNORECASE)
+    source = re.sub(r"\s*```$", "", source)
+    source = re.sub(r"^\s*CATALOG\s*=\s*", "", source, count=1)
+    parsed = ast.literal_eval(source)
 
     if not isinstance(parsed, dict) or not parsed:
-        raise ValueError("Нужен непустой каталог.")
+        raise ValueError("Нужен непустой словарь каталога.")
 
     cleaned = {}
     for raw_key, raw_value in parsed.items():
@@ -2756,16 +2322,6 @@ def _parse_catalog_payload(raw_text):
             raise ValueError(f"{key}: проверьте диапазон цен и нашу цену.")
         cleaned[key] = (flag, name.strip(), prefix.strip(), pmin, pmax, price, lzt_country.strip().upper())
 
-    required_case_keys = {
-        country_key
-        for case_data in CASES.values()
-        for country_key, _weight in case_data[3]
-        if country_key not in CASE_ONLY_COUNTRIES
-    }
-    missing = sorted(required_case_keys - set(cleaned))
-    if missing:
-        raise ValueError("Нельзя убрать страны, используемые в Mystery Box: " + ", ".join(missing))
-
     return cleaned
 
 
@@ -2780,11 +2336,14 @@ def admin_catalog_edit(call):
     _admin_edit(
         call,
         "📱 <b>ОБНОВЛЕНИЕ КАТАЛОГА</b>\n\n"
-        "📎 <b>Прикрепи и отправь файл .txt или .py</b> либо отправь содержимое каталога обычным текстовым сообщением.\n\n"
-        "TXT-формат: <code>CODE|FLAG|NAME|PREFIX|MIN|MAX|PRICE|LZT</code> — одна страна на строку.\n\n"
-        "Также поддерживается Python-словарь <code>CATALOG = { ... }</code>.\n\n"
+        "Отправь следующим сообщением весь каталог в формате Python-словаря, "
+        "как он записан в файле.\n\n"
+        "Можно отправить блок <code>CATALOG = { ... }</code> или только содержимое "
+        "<code>{ ... }</code>.\n\n"
+        "Каждая страна должна иметь 7 полей:\n"
+        "<code>(эмодзи, название, префикс, pmin, pmax, наша_цена, код_LZT)</code>\n\n"
         "После проверки каталог сохранится в базе данных и обновится сразу — "
-        "перезапуск бота не нужен. Если проверка не пройдёт, старый каталог останется без изменений.",
+        "перезапуск бота не нужен. Старый каталог останется, если новый список не пройдёт проверку.",
         kb
     )
     bot.answer_callback_query(call.id)
@@ -3593,17 +3152,16 @@ INDEX_HTML = r"""<!doctype html>
 <meta name="theme-color" content="#090d18"><title>ShopAnerhanova — магазин</title>
 <style>
 :root{--bg:#090d18;--panel:#111827;--panel2:#151f31;--line:rgba(255,255,255,.09);--muted:#91a0b8;--text:#f4f7ff;--blue:#6c8cff;--cyan:#4ce0d2;--green:#47d7a0;--red:#ff6b83;--radius:22px;--shadow:0 18px 55px rgba(0,0,0,.28)}
-*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(ellipse at 15% -10%,rgba(77,111,255,.18),transparent 38%),radial-gradient(ellipse at 100% 15%,rgba(43,211,190,.09),transparent 32%),var(--bg);color:var(--text);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh}button,input,textarea{font:inherit}button{cursor:pointer}.wrap{width:min(1160px,calc(100% - 36px));margin:auto}.top{position:sticky;top:0;z-index:20;background:rgba(9,13,24,.78);backdrop-filter:blur(18px);border-bottom:1px solid var(--line)}.nav{height:76px;display:flex;align-items:center;justify-content:space-between;gap:18px}.brand{display:flex;align-items:center;gap:12px;font-weight:850;letter-spacing:-.5px;font-size:19px}.logo{width:42px;height:42px;border-radius:14px;background:linear-gradient(135deg,#718cff,#44d6c7);display:grid;place-items:center;color:#07111d;font-weight:1000;box-shadow:0 8px 26px #5879ff55}.brand small{display:block;font-size:10px;letter-spacing:1.7px;color:var(--muted);font-weight:700;margin-top:-2px}.navlinks{display:flex;gap:24px;color:var(--muted);font-size:13px}.navlinks a{color:inherit;text-decoration:none}.navlinks a:hover{color:white}.actions{display:flex;gap:10px;align-items:center}.btn{border:1px solid var(--line);background:rgba(255,255,255,.055);color:var(--text);border-radius:13px;padding:11px 16px;font-weight:750;transition:.2s}.btn:hover{transform:translateY(-1px);border-color:#718cff88;background:#718cff18}.btn.primary{background:linear-gradient(110deg,#718cff,#6577f6);border:0;color:white;box-shadow:0 8px 25px #6577f633}.btn.green{background:linear-gradient(110deg,#38cda0,#2aabbd);border:0;color:#061a1b}.btn.small{padding:8px 12px;font-size:12px}.hero{padding:76px 0 44px;display:grid;grid-template-columns:1.2fr .8fr;gap:44px;align-items:center}.eyebrow{display:inline-flex;align-items:center;gap:8px;padding:7px 11px;border:1px solid #5d83ff44;border-radius:99px;color:#aebfff;background:#5d83ff12;font-size:11px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase}.dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 12px var(--green)}h1{font-size:clamp(40px,6vw,68px);line-height:1.02;letter-spacing:-3px;margin:22px 0 18px;font-weight:900}h1 span{background:linear-gradient(100deg,#8ca5ff,#56e1d0);color:transparent;background-clip:text}.lead{max-width:590px;color:#a8b4c9;font-size:16px;line-height:1.8}.hero-buttons{display:flex;gap:12px;margin-top:28px;flex-wrap:wrap}.hero-card{position:relative;padding:26px;border:1px solid #8aa0ff24;border-radius:28px;background:linear-gradient(145deg,rgba(34,48,78,.9),rgba(15,23,39,.88));box-shadow:var(--shadow);overflow:hidden}.hero-card:before{content:"";position:absolute;width:230px;height:230px;border-radius:50%;background:#647fff24;filter:blur(40px);right:-70px;top:-100px}.card-head{display:flex;justify-content:space-between;align-items:center;color:#aebbd0;font-size:12px}.live{color:var(--green);font-weight:800}.balance-big{font-size:38px;font-weight:900;letter-spacing:-1px;margin:22px 0 4px}.subtle{color:var(--muted);font-size:12px}.mini-stats{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:24px}.mini{background:#ffffff08;border:1px solid var(--line);padding:14px;border-radius:16px}.mini b{font-size:20px;display:block}.mini span{font-size:11px;color:var(--muted)}.section{padding:38px 0 26px}.section-head{display:flex;align-items:end;justify-content:space-between;gap:20px;margin-bottom:22px}.kicker{font-size:11px;color:#8fa7ff;letter-spacing:1.6px;text-transform:uppercase;font-weight:850}.section h2{font-size:30px;letter-spacing:-1px;margin:5px 0 0}.muted{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.product{padding:19px;border:1px solid var(--line);border-radius:20px;background:linear-gradient(145deg,#151f31,#101827);transition:.2s}.product:hover{transform:translateY(-3px);border-color:#7791ff66;box-shadow:var(--shadow)}.country{display:flex;align-items:center;gap:12px}.flag{width:48px;height:48px;border-radius:15px;background:#ffffff0b;display:grid;place-items:center;font-size:25px}.product h3{margin:0;font-size:16px}.product .prefix{color:var(--muted);font-size:12px}.price-row{display:flex;align-items:end;justify-content:space-between;margin-top:20px}.price{font-size:23px;font-weight:900;letter-spacing:-.7px}.old{font-size:12px;color:var(--muted);text-decoration:line-through}.product .btn{width:100%;margin-top:15px}.empty{grid-column:1/-1;text-align:center;padding:36px;color:var(--muted);border:1px dashed var(--line);border-radius:18px}.feature-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.feature{padding:20px;border:1px solid var(--line);border-radius:18px;background:#ffffff05}.feature-icon{font-size:23px;margin-bottom:12px}.feature b{display:block;margin-bottom:5px}.feature p{margin:0;color:var(--muted);font-size:13px}.case-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.case{padding:20px;border-radius:20px;border:1px solid #b79bff33;background:linear-gradient(145deg,#241d3c,#131a2b)}.case .emoji{font-size:34px}.case h3{margin:10px 0 3px}.case p{color:var(--muted);font-size:12px;min-height:36px}.case .btn{width:100%}.panel{background:linear-gradient(145deg,#151f31,#101827);border:1px solid var(--line);border-radius:22px;padding:22px}.account-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.rowline{display:flex;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid var(--line);font-size:13px}.rowline:last-child{border:0}.order{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:13px 0;border-bottom:1px solid var(--line)}.status{font-size:11px;padding:5px 9px;border-radius:99px;background:#ffffff0d;color:#b9c7dc}.status.completed{color:var(--green);background:#47d7a018}.footer{border-top:1px solid var(--line);margin-top:60px;padding:28px 0 40px;color:var(--muted);font-size:12px;display:flex;justify-content:space-between;gap:15px;flex-wrap:wrap}.modal{position:fixed;inset:0;z-index:50;background:#02050bd9;backdrop-filter:blur(9px);display:none;place-items:center;padding:18px}.modal.show{display:grid}.dialog{width:min(440px,100%);background:#121c2c;border:1px solid #ffffff1a;border-radius:24px;padding:25px;box-shadow:0 25px 90px #0009}.dialog h3{font-size:22px;margin:0 0 7px}.dialog p{color:var(--muted);font-size:13px}.field{width:100%;padding:13px 14px;border:1px solid var(--line);background:#080f1d;color:white;border-radius:13px;outline:none;margin:7px 0 12px}.field:focus{border-color:#7791ff}.dialog .btn{width:100%;margin-top:8px}.close{float:right;background:none;border:0;color:var(--muted);font-size:22px}.toast{position:fixed;z-index:80;bottom:22px;left:50%;transform:translate(-50%,20px);opacity:0;pointer-events:none;padding:13px 18px;border:1px solid var(--line);border-radius:13px;background:#1b2940;box-shadow:var(--shadow);transition:.25s;max-width:calc(100% - 30px);font-size:13px}.toast.show{opacity:1;transform:translate(-50%,0)}.hidden{display:none!important}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(ellipse at 15% -10%,rgba(77,111,255,.18),transparent 38%),radial-gradient(ellipse at 100% 15%,rgba(43,211,190,.09),transparent 32%),var(--bg);color:var(--text);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh}button,input,textarea{font:inherit}button{cursor:pointer}.wrap{width:min(1160px,calc(100% - 36px));margin:auto}.top{position:sticky;top:0;z-index:20;background:rgba(9,13,24,.78);backdrop-filter:blur(18px);border-bottom:1px solid var(--line)}.nav{height:76px;display:flex;align-items:center;justify-content:space-between;gap:18px}.brand{display:flex;align-items:center;gap:12px;font-weight:850;letter-spacing:-.5px;font-size:19px}.logo{width:42px;height:42px;border-radius:14px;background:linear-gradient(135deg,#718cff,#44d6c7);display:grid;place-items:center;color:#07111d;font-weight:1000;box-shadow:0 8px 26px #5879ff55}.brand small{display:block;font-size:10px;letter-spacing:1.7px;color:var(--muted);font-weight:700;margin-top:-2px}.navlinks{display:flex;gap:24px;color:var(--muted);font-size:13px}.navlinks a{color:inherit;text-decoration:none}.navlinks a:hover{color:white}.actions{display:flex;gap:10px;align-items:center}.btn{border:1px solid var(--line);background:rgba(255,255,255,.055);color:var(--text);border-radius:13px;padding:11px 16px;font-weight:750;transition:.2s}.btn:hover{transform:translateY(-1px);border-color:#718cff88;background:#718cff18}.btn.primary{background:linear-gradient(110deg,#718cff,#6577f6);border:0;color:white;box-shadow:0 8px 25px #6577f633}.btn.green{background:linear-gradient(110deg,#38cda0,#2aabbd);border:0;color:#061a1b}.btn.small{padding:8px 12px;font-size:12px}.hero{padding:76px 0 44px;display:grid;grid-template-columns:1.2fr .8fr;gap:44px;align-items:center}.eyebrow{display:inline-flex;align-items:center;gap:8px;padding:7px 11px;border:1px solid #5d83ff44;border-radius:99px;color:#aebfff;background:#5d83ff12;font-size:11px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase}.dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 12px var(--green)}h1{font-size:clamp(40px,6vw,68px);line-height:1.02;letter-spacing:-3px;margin:22px 0 18px;font-weight:900}h1 span{background:linear-gradient(100deg,#8ca5ff,#56e1d0);color:transparent;background-clip:text}.lead{max-width:590px;color:#a8b4c9;font-size:16px;line-height:1.8}.hero-buttons{display:flex;gap:12px;margin-top:28px;flex-wrap:wrap}.hero-card{position:relative;padding:26px;border:1px solid #8aa0ff24;border-radius:28px;background:linear-gradient(145deg,rgba(34,48,78,.9),rgba(15,23,39,.88));box-shadow:var(--shadow);overflow:hidden}.hero-card:before{content:"";position:absolute;width:230px;height:230px;border-radius:50%;background:#647fff24;filter:blur(40px);right:-70px;top:-100px}.card-head{display:flex;justify-content:space-between;align-items:center;color:#aebbd0;font-size:12px}.live{color:var(--green);font-weight:800}.balance-big{font-size:38px;font-weight:900;letter-spacing:-1px;margin:22px 0 4px}.subtle{color:var(--muted);font-size:12px}.mini-stats{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:24px}.mini{background:#ffffff08;border:1px solid var(--line);padding:14px;border-radius:16px}.mini b{font-size:20px;display:block}.mini span{font-size:11px;color:var(--muted)}.section{padding:38px 0 26px}.section-head{display:flex;align-items:end;justify-content:space-between;gap:20px;margin-bottom:22px}.kicker{font-size:11px;color:#8fa7ff;letter-spacing:1.6px;text-transform:uppercase;font-weight:850}.section h2{font-size:30px;letter-spacing:-1px;margin:5px 0 0}.muted{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.product{padding:19px;border:1px solid var(--line);border-radius:20px;background:linear-gradient(145deg,#151f31,#101827);transition:.2s}.product:hover{transform:translateY(-3px);border-color:#7791ff66;box-shadow:var(--shadow)}.country{display:flex;align-items:center;gap:12px}.flag{width:48px;height:48px;border-radius:15px;background:#ffffff0b;display:grid;place-items:center;font-size:25px}.product h3{margin:0;font-size:16px}.product .prefix{color:var(--muted);font-size:12px}.price-row{display:flex;align-items:end;justify-content:space-between;margin-top:20px}.price{font-size:23px;font-weight:900;letter-spacing:-.7px}.old{font-size:12px;color:var(--muted);text-decoration:line-through}.product .btn{width:100%;margin-top:15px}.empty{grid-column:1/-1;text-align:center;padding:36px;color:var(--muted);border:1px dashed var(--line);border-radius:18px}.feature-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.feature{padding:20px;border:1px solid var(--line);border-radius:18px;background:#ffffff05}.feature-icon{font-size:23px;margin-bottom:12px}.feature b{display:block;margin-bottom:5px}.feature p{margin:0;color:var(--muted);font-size:13px}.panel{background:linear-gradient(145deg,#151f31,#101827);border:1px solid var(--line);border-radius:22px;padding:22px}.account-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.rowline{display:flex;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid var(--line);font-size:13px}.rowline:last-child{border:0}.order{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:13px 0;border-bottom:1px solid var(--line)}.status{font-size:11px;padding:5px 9px;border-radius:99px;background:#ffffff0d;color:#b9c7dc}.status.completed{color:var(--green);background:#47d7a018}.footer{border-top:1px solid var(--line);margin-top:60px;padding:28px 0 40px;color:var(--muted);font-size:12px;display:flex;justify-content:space-between;gap:15px;flex-wrap:wrap}.modal{position:fixed;inset:0;z-index:50;background:#02050bd9;backdrop-filter:blur(9px);display:none;place-items:center;padding:18px}.modal.show{display:grid}.dialog{width:min(440px,100%);background:#121c2c;border:1px solid #ffffff1a;border-radius:24px;padding:25px;box-shadow:0 25px 90px #0009}.dialog h3{font-size:22px;margin:0 0 7px}.dialog p{color:var(--muted);font-size:13px}.field{width:100%;padding:13px 14px;border:1px solid var(--line);background:#080f1d;color:white;border-radius:13px;outline:none;margin:7px 0 12px}.field:focus{border-color:#7791ff}.dialog .btn{width:100%;margin-top:8px}.close{float:right;background:none;border:0;color:var(--muted);font-size:22px}.toast{position:fixed;z-index:80;bottom:22px;left:50%;transform:translate(-50%,20px);opacity:0;pointer-events:none;padding:13px 18px;border:1px solid var(--line);border-radius:13px;background:#1b2940;box-shadow:var(--shadow);transition:.25s;max-width:calc(100% - 30px);font-size:13px}.toast.show{opacity:1;transform:translate(-50%,0)}.hidden{display:none!important}
 .menuBtn{width:42px;height:42px;border-radius:13px;border:1px solid var(--line);background:#ffffff09;color:white;font-size:22px;display:grid;place-items:center;flex:none}
-.drawerShade{position:fixed;inset:0;background:#02050bd9;z-index:60;display:none}.drawerShade.show{display:block}.drawer{position:absolute;left:0;top:0;bottom:0;width:min(310px,86vw);padding:24px;background:#111b2c;border-right:1px solid var(--line);box-shadow:20px 0 60px #0008}.drawerHead{display:flex;justify-content:space-between;align-items:center;margin-bottom:25px}.drawer a{display:block;padding:14px 12px;margin:5px 0;border-radius:12px;color:var(--text);text-decoration:none;background:#ffffff07}.drawer a:hover{background:#718cff22}.searchbar{display:flex;gap:10px;margin:0 0 18px}.searchbar .field{margin:0}.chatBox{height:300px;overflow:auto;padding:12px;border:1px solid var(--line);border-radius:15px;background:#080f1d;margin:12px 0}.chatMsg{max-width:85%;padding:10px 12px;margin:8px 0;border-radius:13px;background:#ffffff10;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}.chatMsg.mine{margin-left:auto;background:#536fe044}.chatMeta{font-size:10px;color:var(--muted);margin-top:4px}.adminTicket{border:1px solid var(--line);border-radius:13px;padding:12px;margin:9px 0}.skeleton{height:140px;border-radius:18px;background:linear-gradient(90deg,#ffffff06,#ffffff12,#ffffff06);background-size:200% 100%;animation:shimmer 1.4s infinite}@keyframes shimmer{to{background-position:-200% 0}}@media(max-width:850px){.hero{grid-template-columns:1fr;padding-top:50px}.hero-card{max-width:520px}.grid,.case-grid{grid-template-columns:repeat(2,1fr)}.navlinks{display:none}}@media(max-width:560px){.wrap{width:min(100% - 26px,1160px)}.nav{height:66px}.brand{font-size:16px}.logo{width:38px;height:38px}.actions .btn{padding:9px 11px;font-size:12px}.hero{padding:42px 0 25px;gap:25px}h1{font-size:43px;letter-spacing:-2px}.lead{font-size:14px}.hero-card{padding:20px}.grid,.case-grid,.feature-grid,.account-grid{grid-template-columns:1fr}.section h2{font-size:25px}.section-head{align-items:start;flex-direction:column}.balance-big{font-size:32px}.footer{margin-top:38px}}
+.drawerShade{position:fixed;inset:0;background:#02050bd9;z-index:60;display:none}.drawerShade.show{display:block}.drawer{position:absolute;left:0;top:0;bottom:0;width:min(310px,86vw);padding:24px;background:#111b2c;border-right:1px solid var(--line);box-shadow:20px 0 60px #0008}.drawerHead{display:flex;justify-content:space-between;align-items:center;margin-bottom:25px}.drawer a{display:block;padding:14px 12px;margin:5px 0;border-radius:12px;color:var(--text);text-decoration:none;background:#ffffff07}.drawer a:hover{background:#718cff22}.searchbar{display:flex;gap:10px;margin:0 0 18px}.searchbar .field{margin:0}.chatBox{height:300px;overflow:auto;padding:12px;border:1px solid var(--line);border-radius:15px;background:#080f1d;margin:12px 0}.chatMsg{max-width:85%;padding:10px 12px;margin:8px 0;border-radius:13px;background:#ffffff10;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}.chatMsg.mine{margin-left:auto;background:#536fe044}.chatMeta{font-size:10px;color:var(--muted);margin-top:4px}.adminTicket{border:1px solid var(--line);border-radius:13px;padding:12px;margin:9px 0}.skeleton{height:140px;border-radius:18px;background:linear-gradient(90deg,#ffffff06,#ffffff12,#ffffff06);background-size:200% 100%;animation:shimmer 1.4s infinite}@keyframes shimmer{to{background-position:-200% 0}}@media(max-width:850px){.hero{grid-template-columns:1fr;padding-top:50px}.hero-card{max-width:520px}.grid{grid-template-columns:repeat(2,1fr)}.navlinks{display:none}}@media(max-width:560px){.wrap{width:min(100% - 26px,1160px)}.nav{height:66px}.brand{font-size:16px}.logo{width:38px;height:38px}.actions .btn{padding:9px 11px;font-size:12px}.hero{padding:42px 0 25px;gap:25px}h1{font-size:43px;letter-spacing:-2px}.lead{font-size:14px}.hero-card{padding:20px}.grid,.feature-grid,.account-grid{grid-template-columns:1fr}.section h2{font-size:25px}.section-head{align-items:start;flex-direction:column}.balance-big{font-size:32px}.footer{margin-top:38px}}
 </style></head>
 <body>
-<header class="top"><div class="wrap nav"><button class="menuBtn" onclick="toggleMenu(true)" aria-label="Открыть меню">☰</button><div class="brand"><div class="logo">F</div><div><span id="shopName">ShopAnerhanova</span><small>DIGITAL STORE</small></div></div><nav class="navlinks"><a href="#catalog">Каталог</a><a href="#boxes">Mystery Box</a><a href="#features">Преимущества</a><a href="#account">Кабинет</a></nav><div class="actions"><button class="btn small" id="balanceBtn" onclick="scrollToAccount()">Баланс: <span id="navBalance">—</span></button><button class="btn primary small" id="loginBtn" onclick="openModal('authModal')">Войти</button></div></div></header>
+<header class="top"><div class="wrap nav"><button class="menuBtn" onclick="toggleMenu(true)" aria-label="Открыть меню">☰</button><div class="brand"><div class="logo">F</div><div><span id="shopName">ShopAnerhanova</span><small>DIGITAL STORE</small></div></div><nav class="navlinks"><a href="#catalog">Каталог</a><a href="#features">Преимущества</a><a href="#account">Кабинет</a></nav><div class="actions"><button class="btn small" id="balanceBtn" onclick="scrollToAccount()">Баланс: <span id="navBalance">—</span></button><button class="btn primary small" id="loginBtn" onclick="openModal('authModal')">Войти</button></div></div></header>
 <main class="wrap">
 <section class="hero"><div><div class="eyebrow"><i class="dot"></i> Магазин работает онлайн</div><h1>Твой цифровой<br><span>магазин.</span></h1><p class="lead">Удобный каталог, быстрые покупки и управление балансом в одном месте. Войди через Telegram и пользуйся всеми возможностями магазина.</p><div class="hero-buttons"><button class="btn primary" onclick="document.querySelector('#catalog').scrollIntoView()">Открыть каталог&nbsp; →</button><button class="btn" onclick="openModal('authModal')">Войти через Telegram</button></div></div>
 <div class="hero-card"><div class="card-head"><span>ЛИЧНЫЙ БАЛАНС</span><span class="live">● ONLINE</span></div><div class="balance-big" id="heroBalance">— ₽</div><div class="subtle" id="heroCaption">Войдите, чтобы увидеть свой баланс</div><div class="mini-stats"><div class="mini"><b id="soldCount">—</b><span>ПОКУПОК</span></div><div class="mini"><b id="countryCount">—</b><span>НАПРАВЛЕНИЙ</span></div></div><button class="btn green" style="width:100%;margin-top:18px" onclick="openModal('depositModal')">＋ Пополнить баланс</button></div></section>
 <section class="section" id="catalog"><div class="section-head"><div><div class="kicker">Выбери то, что нужно</div><h2>Каталог</h2><div class="muted" style="font-size:13px;margin-top:5px">Актуальные предложения магазина</div></div><button class="btn small" onclick="loadCatalog()">↻ Обновить</button></div><div class="searchbar"><input class="field" id="catalogSearch" placeholder="Поиск аккаунтов по стране или коду" oninput="filterCatalog()"></div><div class="grid" id="catalogGrid"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div></section>
-<section class="section" id="boxes"><div class="section-head"><div><div class="kicker">Попробуй удачу</div><h2>Mystery Box</h2><div class="muted" style="font-size:13px;margin-top:5px">Содержимое определяется случайно</div></div></div><div class="case-grid" id="caseGrid"><div class="skeleton"></div></div></section>
 <section class="section" id="features"><div class="section-head"><div><div class="kicker">Почему ShopAnerhanova</div><h2>Всё просто и понятно</h2></div></div><div class="feature-grid"><div class="feature"><div class="feature-icon">⚡</div><b>Быстрый процесс</b><p>Удобный интерфейс и понятные шаги от выбора до заказа.</p></div><div class="feature"><div class="feature-icon">🔐</div><b>Вход через Telegram</b><p>Подтверждение входа одноразовым кодом в Telegram-боте.</p></div><div class="feature"><div class="feature-icon">💬</div><b>Поддержка</b><p>Уведомления о заказах и платежах приходят в Telegram.</p></div></div></section>
 <section class="section" id="support"><div class="section-head"><div><div class="kicker">Мы на связи</div><h2>Поддержка</h2><div class="muted" style="font-size:13px">Напиши сообщение — ответ появится здесь</div></div></div><div class="panel"><div id="supportGuest" class="muted">Войдите через Telegram, чтобы написать в поддержку.</div><div id="supportUser" class="hidden"><div class="chatBox" id="supportChat"></div><textarea class="field" id="supportText" rows="3" placeholder="Напишите сообщение..."></textarea><button class="btn primary" onclick="sendSupport()">Отправить сообщение</button></div></div></section>
 <section class="section hidden" id="adminSupport"><div class="section-head"><div><div class="kicker">Администрирование</div><h2>Поддержка — админ</h2></div><button class="btn small" onclick="loadAdminSupport()">Обновить</button></div><div class="panel"><div id="adminTickets">Загрузка обращений…</div></div></section>
@@ -3613,7 +3171,7 @@ INDEX_HTML = r"""<!doctype html>
 <div class="modal" id="demoPaymentModal"><div class="dialog"><button class="close" onclick="closeModal('demoPaymentModal')">×</button><div class="kicker">Тестовый режим</div><h3>Выбор способа оплаты</h3><p id="demoSelectedTariff">Выбранный тариф</p><div class="feature" style="margin:14px 0"><div class="feature-icon">🏦</div><b>СБП</b> <span class="subtle" style="font-size:12px">(Еще не доступно)</span><p>Оплата через СБП — Еще не доступно. В тестовом режиме можно оформить только демонстрационный заказ — перевод не создаётся.</p><button class="btn primary" style="width:100%;margin-top:12px" onclick="demoPurchase()">Оформить тестовую покупку</button></div><div id="demoPaymentStatus" class="subtle" style="margin-top:12px"></div><button class="btn" style="width:100%;margin-top:10px" onclick="closeModal('demoPaymentModal')">Назад к тарифам</button></div></div>
 <div class="modal" id="depositModal"><div class="dialog"><button class="close" onclick="closeModal('depositModal')">×</button><div class="kicker">Пополнение</div><h3>Пополнить баланс</h3><p>Выбери способ и укажи сумму. После оплаты вернись сюда и проверь статус.</p><label class="subtle">Сумма</label><input class="field" id="depositAmount" type="number" min="1" step="1" placeholder="Например, 100"><div style="display:grid;grid-template-columns:1fr;gap:9px"><button class="btn" onclick="showSbpUnavailable()">🏦 СБП — Еще не доступно</button><button class="btn green" onclick="deposit('usdt')">USDT</button></div><button class="btn" style="width:100%;margin-top:9px" onclick="depositStars()">⭐ Пополнить в Telegram Stars</button><div id="paymentStatus" class="subtle" style="margin-top:14px"></div></div></div>
 <div class="modal" id="legalModal"><div class="dialog" style="max-width:760px;max-height:85vh;overflow:auto"><button class="close" onclick="closeModal('legalModal')">×</button><div class="kicker">Документы ShopAnerhanova</div><h3 id="legalTitle">Документы</h3><div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0"><button class="btn small" onclick="openLegal('agreement')">Пользовательское соглашение</button><button class="btn small" onclick="openLegal('privacy')">Политика конфиденциальности</button></div><div id="legalBody" class="subtle" style="white-space:pre-wrap;line-height:1.65;overflow-wrap:anywhere">Загрузка документов…</div></div></div>
-<div class="drawerShade" id="drawerShade" onclick="if(event.target===this)toggleMenu(false)"><aside class="drawer"><div class="drawerHead"><b>ShopAnerhanova · Меню</b><button class="close" onclick="toggleMenu(false)">×</button></div><a href="#catalog" onclick="toggleMenu(false)">🛍 Аккаунты</a><a href="#account" onclick="toggleMenu(false)">📦 Покупки и профиль</a><a href="#account" onclick="toggleMenu(false);openModal('depositModal')">💰 Баланс</a><a href="#boxes" onclick="toggleMenu(false)">🎁 Mystery Box</a><a href="#support" onclick="toggleMenu(false)">💬 Поддержка</a><a href="#" onclick="toggleMenu(false);openLegal('agreement');return false">📜 Пользовательское соглашение</a><a href="#" onclick="toggleMenu(false);openLegal('privacy');return false">🔒 Политика конфиденциальности</a></aside></div>
+<div class="drawerShade" id="drawerShade" onclick="if(event.target===this)toggleMenu(false)"><aside class="drawer"><div class="drawerHead"><b>ShopAnerhanova · Меню</b><button class="close" onclick="toggleMenu(false)">×</button></div><a href="#catalog" onclick="toggleMenu(false)">🛍 Аккаунты</a><a href="#account" onclick="toggleMenu(false)">📦 Покупки и профиль</a><a href="#account" onclick="toggleMenu(false);openModal('depositModal')">💰 Баланс</a><a href="#support" onclick="toggleMenu(false)">💬 Поддержка</a><a href="#" onclick="toggleMenu(false);openLegal('agreement');return false">📜 Пользовательское соглашение</a><a href="#" onclick="toggleMenu(false);openLegal('privacy');return false">🔒 Политика конфиденциальности</a></aside></div>
 <div class="toast" id="toast"></div>
 <script>
 let config={}, me=null, authStep=1, pendingPayment=null, catalogItems=[];
@@ -3640,16 +3198,14 @@ async function openLegal(kind){
 
 function scrollToAccount(){document.querySelector('#account').scrollIntoView({behavior:'smooth'})}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function init(){ $('year').textContent=new Date().getFullYear();try{config=await api('/api/config');$('shopName').textContent=config.name;$('footerName').textContent=config.name;$('soldCount').textContent=config.sold;$('countryCount').textContent=config.countries;$('depositAmount').min=1;await loadCatalog();await loadBoxes();await loadAccount()}catch(e){toast(e.message)}}
+async function init(){ $('year').textContent=new Date().getFullYear();try{config=await api('/api/config');$('shopName').textContent=config.name;$('footerName').textContent=config.name;$('soldCount').textContent=config.sold;$('countryCount').textContent=config.countries;$('depositAmount').min=1;await loadCatalog();await loadAccount()}catch(e){toast(e.message)}}
 async function loadCatalog(){try{const d=await api('/api/catalog');catalogItems=d.items||[];renderCatalog(catalogItems)}catch(e){$('catalogGrid').innerHTML='<div class="empty">Не удалось загрузить каталог</div>';toast(e.message)}}
-async function loadBoxes(){try{const d=await api('/api/boxes');$('caseGrid').innerHTML=d.boxes.length?d.boxes.map(x=>`<article class="case"><div class="emoji">${esc(x.emoji)}</div><h3>${esc(x.name)}</h3><p>${x.prizes.length} возможных вариантов · случайный приз</p><div class="price">${money(x.price)}</div><button class="btn" style="margin-top:15px" onclick="openBox('${esc(x.key)}','${esc(x.name)}')">Открыть бокс</button></article>`).join(''):'<div class="empty">Боксы пока не настроены</div>'}catch(e){$('caseGrid').innerHTML='<div class="empty">Не удалось загрузить боксы</div>'}}
 async function loadAccount(){try{const d=await api('/api/me');me=d.user;if(!me){$('guestPanel').classList.remove('hidden');$('userPanel').classList.add('hidden');$('loginBtn').textContent='Войти';$('navBalance').textContent='—';$('heroBalance').textContent='— ₽';$('heroCaption').textContent='Войдите, чтобы увидеть свой баланс';$('logoutBtn').style.display='none';$('supportGuest').classList.remove('hidden');$('supportUser').classList.add('hidden');$('adminSupport').classList.add('hidden');return}$('guestPanel').classList.add('hidden');$('userPanel').classList.remove('hidden');$('loginBtn').textContent='Профиль';const displayedBalance=me.demo?'∞ ₽':money(me.balance);$('navBalance').textContent=displayedBalance;$('heroBalance').textContent=displayedBalance;$('heroCaption').textContent=me.demo?'Бесконечный тестовый баланс · реальные деньги не используются':'Ваш доступный баланс';$('accountBalance').textContent=displayedBalance;$('accountInfo').textContent=(me.demo?'ТЕСТОВЫЙ РЕЖИМ · ':'')+`Telegram ID: ${me.id} · Покупок: ${me.orders} · В ShopAnerhanova: ${esc(me.member_for||'—')}`;$('logoutBtn').style.display='inline-block';$('supportGuest').classList.add('hidden');$('supportUser').classList.remove('hidden');$('adminSupport').classList.toggle('hidden',!me.admin);await loadOrders();await loadSupport();if(me.admin)await loadAdminSupport()}catch(e){console.log(e)}}
 async function loadOrders(){try{const d=await api('/api/orders');$('ordersList').innerHTML=d.orders.length?d.orders.map(o=>`<div class="order"><div><b>Заказ #${o.id}</b><div class="subtle">${esc(o.country?.name||'Покупка')} · ${new Date(o.created*1000).toLocaleString('ru-RU')}</div>${o.phone?`<div class="subtle">${esc(o.phone)}</div>`:''}</div><div style="text-align:right"><b>${money(o.price)}</b><div class="status ${o.status==='completed'?'completed':''}">${esc(o.status)}</div>${o.can_sms?`<button class="btn small" style="margin-top:5px" onclick="getSms(${o.id})">Код</button>`:''}</div></div>`).join(''):'<div class="subtle">Заказов пока нет</div>'}catch(e){$('ordersList').textContent=e.message}}
 async function authAction(){try{if(authStep===1){const id=$('tgId').value.trim();if(id==='0'){authStep='demo';$('demoPassWrap').classList.remove('hidden');$('tgId').readOnly=true;$('authHint').textContent='Демонстрационный режим ShopAnerhanova. Это не банковский сервис; не вводите реальные банковские пароли.';$('authAction').textContent='Войти в тестовый режим';return}await api('/api/auth/code','POST',{user_id:id});authStep=2;$('codeWrap').classList.remove('hidden');$('authHint').textContent='Код отправлен ботом. Введи его ниже.';$('authAction').textContent='Подтвердить вход';toast('Код отправлен в Telegram')}else if(authStep==='demo'){await api('/api/bank-demo/login','POST',{user_id:'0',password:$('demoPass').value});authStep=1;$('demoPassWrap').classList.add('hidden');$('demoPass').value='';$('tgId').readOnly=false;$('tgId').value='';$('authHint').textContent='Укажи свой Telegram ID. Бот отправит одноразовый код в личные сообщения.';$('authAction').textContent='Получить код';closeModal('authModal');toast('Открыт тестовый режим');await loadAccount()}else{await api('/api/auth/verify','POST',{user_id:$('tgId').value.trim(),code:$('loginCode').value.trim()});authStep=1;$('codeWrap').classList.add('hidden');$('loginCode').value='';closeModal('authModal');toast('Вы успешно вошли');await loadAccount()}}catch(e){toast(e.message)}}
 async function logout(){try{await api('/api/auth/logout','POST',{});me=null;await loadAccount();toast('Вы вышли из аккаунта')}catch(e){toast(e.message)}}
 async function buy(key,name){if(!me){toast('Для покупки войдите в аккаунт');openModal('authModal');return}if(me.demo){demoSelectedCountry=key;$('demoSelectedTariff').textContent='Выбранный тариф: '+name;$('demoPaymentStatus').textContent='';openModal('demoPaymentModal');return}if(!confirm(`Оформить покупку: ${name}?`))return;try{const d=await api('/api/buy','POST',{country:key});toast('Заказ принят. Проверяем наличие…');let n=0;const timer=setInterval(async()=>{n++;try{const j=await api('/api/job/'+encodeURIComponent(d.job));if(j.status==='done'){clearInterval(timer);toast('Покупка завершена');await loadAccount()}else if(j.status==='error'){clearInterval(timer);toast(j.error||'Покупка не выполнена')}else if(n>60){clearInterval(timer);toast('Проверка продолжается. Загляните в заказы позже.')}}catch(e){clearInterval(timer);toast(e.message)}},2000)}catch(e){toast(e.message)}}
 let demoSelectedCountry='';async function demoPurchase(){if(!demoSelectedCountry)return;try{const d=await api('/api/demo/buy','POST',{country:demoSelectedCountry});closeModal('demoPaymentModal');toast('Тестовая покупка оформлена · заказ #'+d.order.id);await loadAccount()}catch(e){toast(e.message)}}
-async function openBox(key,name){if(!me){toast('Сначала войдите в аккаунт');openModal('authModal');return}if(!confirm(`Открыть «${name}»?`))return;try{const d=await api('/api/box','POST',{key});toast(`Бокс открыт! Заказ #${d.order_id}`);await loadAccount()}catch(e){toast(e.message)}}
 function showSbpUnavailable(){toast('СБП — Еще не доступно')}
 async function deposit(method){const amount=Number($('depositAmount').value);if(!Number.isFinite(amount)||amount<=0){toast('Укажи корректную сумму');return}try{const d=await api('/api/deposit/'+method,'POST',{amount});pendingPayment=d.payment_id;$('paymentStatus').innerHTML=`Счёт создан. <a href="${esc(d.url||'#')}" target="_blank" rel="noopener" style="color:#91a8ff">Перейти к оплате ↗</a><br><button class="btn small" style="margin-top:10px" onclick="checkPayment()">Проверить оплату</button>`;if(d.url)window.open(d.url,'_blank','noopener');toast('Счёт создан')}catch(e){toast(e.message)}}
 async function checkPayment(){if(!pendingPayment)return;try{const d=await api('/api/deposit/check','POST',{payment_id:pendingPayment});if(d.status==='paid'){toast('Оплата подтверждена!');$('paymentStatus').textContent='Оплата получена, баланс пополнен.';pendingPayment=null;await loadAccount()}else{$('paymentStatus').textContent=d.status==='canceled'?'Платёж отменён':'Платёж пока ожидает подтверждения.'}}catch(e){toast(e.message)}}
@@ -3794,21 +3350,6 @@ def api_catalog():
                           price=c["price"], final=final_price(c["price"], promo)))
     return ok(items=items, promo=promo)
 
-
-@app.get("/api/boxes")
-def api_boxes():
-    boxes = []
-    for key, (emoji, name, price, prizes) in shop.CASES.items():
-        total = sum(w for _, w in prizes)
-        lst = []
-        for ck, w in prizes:
-            c = country(ck)
-            if c:
-                lst.append(dict(key=ck, name=c["name"], prefix=c["prefix"], cc=c["cc"],
-                                chance=round(w * 100 / total, 1)))
-        lst.sort(key=lambda x: -x["chance"])
-        boxes.append(dict(key=key, emoji=emoji, name=name, price=price, prizes=lst))
-    return ok(boxes=boxes)
 
 
 # ---------------------------------------------------------------- покупка аккаунта
@@ -3996,37 +3537,6 @@ def api_job(jid):
         return fail("Задача не найдена", 404)
     return ok(status=j.get("status"), step=j.get("step"), error=j.get("error"), result=j.get("result"))
 
-
-# ---------------------------------------------------------------- Mystery Box
-
-
-@app.post("/api/box")
-@login_required
-def api_box():
-    key = str(body().get("key", ""))
-    if key not in shop.CASES:
-        return fail("Бокс не найден")
-    emoji, name, price, prizes = shop.CASES[key]
-    u = uid()
-    if not rate_limit(f"box:{u}", 6, 30):
-        return fail("Не так быстро", 429)
-    ckey = random.choices([c for c, _ in prizes], weights=[w for _, w in prizes], k=1)[0]
-    c = country(ckey)
-    with db_lock:
-        cur.execute("UPDATE users SET balance=balance-? WHERE user_id=? AND balance>=?", (price, u, price))
-        if cur.rowcount != 1:
-            conn.rollback()
-            return fail("Недостаточно средств", 402)
-        cur.execute("""INSERT INTO orders (user_id,product_id,item_id,price,status,created,country_key,lolz_item_id,phone)
-                       VALUES (?,0,0,?,'pending',?,?,'','')""", (u, price, int(time.time()), ckey))
-        oid = cur.lastrowid
-        conn.commit()
-    tg_send(u, f"🎁 <b>Mystery Box «{name}» открыт на сайте</b>\n🌍 Приз: {c['flag']} {c['name']}\n"
-               f"📦 Заказ #{oid}\n\n⏳ Аккаунт выдаст администратор вручную.")
-    notify_admin(f"🎰 <b>Mystery Box «{name}» #{oid}</b> (сайт)\n👤 ID {u}\n🌍 {c['flag']} {c['name']}\n"
-                 f"💰 {price} ₽\n\n⚠️ Нужна ручная выдача — в админке сайта или командой в боте.")
-    return ok(order_id=oid, price=price, balance=fmt_money(shop.get_balance(u)),
-              prize=dict(key=ckey, name=c["name"], prefix=c["prefix"], cc=c["cc"]))
 
 
 # ---------------------------------------------------------------- заказы, SMS, отзывы, промо
@@ -4247,12 +3757,8 @@ def support_send():
         return fail("Сообщение должно содержать от 1 до 2000 символов")
     if not rate_limit(f"support:{user_id}", 12, 60):
         return fail("Слишком часто. Подожди минуту.", 429)
-    now = int(time.time())
     ex("INSERT INTO support_messages (user_id,sender,message,created,is_read) VALUES (?,?,?,?,0)",
-       (user_id, "user", message, now))
-    ex("""INSERT INTO support_tickets(user_id,status,created,updated) VALUES(?,?,?,?)
-        ON CONFLICT(user_id) DO UPDATE SET status='open',updated=excluded.updated""",
-       (user_id, "open", now, now))
+       (user_id, "user", message, int(time.time())))
     notify_admin(f"💬 <b>Новое сообщение в поддержке</b>\nПользователь: <code>{'ТЕСТОВЫЙ АККАУНТ (ID 0)' if session.get('bank_demo') else user_id}</code>\n{html.escape(message[:900])}")
     return ok()
 
@@ -4289,10 +3795,8 @@ def admin_support_reply():
             return fail("Тестовое обращение не найдено", 404)
     elif not q("SELECT 1 FROM users WHERE user_id=?", (user_id,), one=True):
         return fail("Пользователь не найден", 404)
-    now = int(time.time())
     ex("INSERT INTO support_messages (user_id,sender,message,created,is_read) VALUES (?,?,?,?,1)",
-       (user_id, "admin", message, now))
-    ex("UPDATE support_tickets SET updated=? WHERE user_id=?", (now, user_id))
+       (user_id, "admin", message, int(time.time())))
     if user_id != 0:
         tg_send(user_id, "💬 <b>Ответ поддержки ShopAnerhanova:</b>\n" + message)
     return ok()
