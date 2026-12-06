@@ -2292,15 +2292,49 @@ def admin_panel(call):
 # =========================================================
 
 def _parse_catalog_payload(raw_text):
-    """Безопасно разбирает только литерал словаря, без выполнения Python-кода."""
-    source = (raw_text or "").strip()
+    """Разбирает каталог в табличном CODE|FLAG|... или старом Python-формате."""
+    source = (raw_text or "").strip().lstrip("\ufeff")
+    if not source:
+        raise ValueError("Файл каталога пустой.")
+
+    # Основной формат .txt: CODE|FLAG|NAME|PREFIX|MIN|MAX|PRICE|LZT
+    # Эмодзи здесь пишутся без кавычек, поэтому сначала проверяем табличный формат.
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    data_lines = [line for line in lines if not line.startswith(("#", "//"))]
+    if data_lines and "|" in data_lines[0]:
+        cleaned = {}
+        for line_no, line in enumerate(data_lines, 1):
+            parts = [part.strip() for part in line.split("|")]
+            if parts and parts[0].upper() == "CODE":
+                continue
+            if len(parts) != 8:
+                raise ValueError(f"Строка {line_no}: ожидалось 8 полей CODE|FLAG|NAME|PREFIX|MIN|MAX|PRICE|LZT.")
+            code, flag, name, prefix, pmin, pmax, price, lzt_country = parts
+            key = code.upper()
+            if not re.fullmatch(r"[A-Z0-9_]{2,8}", key):
+                raise ValueError(f"Строка {line_no}: некорректный код страны: {code!r}")
+            if key in cleaned:
+                raise ValueError(f"Строка {line_no}: код {key} указан повторно.")
+            if not name or not prefix or not lzt_country:
+                raise ValueError(f"Строка {line_no}: название, префикс и код LZT не должны быть пустыми.")
+            try:
+                pmin, pmax, price = int(pmin), int(pmax), int(price)
+            except ValueError:
+                raise ValueError(f"Строка {line_no}: MIN, MAX и PRICE должны быть целыми числами.")
+            if pmin < 0 or pmax < pmin or price < 0:
+                raise ValueError(f"Строка {line_no}: проверьте MIN, MAX и PRICE.")
+            cleaned[key] = (flag, name, prefix, pmin, pmax, price, lzt_country.upper())
+        if not cleaned:
+            raise ValueError("В файле нет ни одной страны каталога.")
+        return cleaned
+
+    # Совместимость со старым форматом Python-словаря.
     source = re.sub(r"^```(?:python)?\s*", "", source, flags=re.IGNORECASE)
     source = re.sub(r"\s*```$", "", source)
     source = re.sub(r"^\s*CATALOG\s*=\s*", "", source, count=1)
     parsed = ast.literal_eval(source)
-
     if not isinstance(parsed, dict) or not parsed:
-        raise ValueError("Нужен непустой словарь каталога.")
+        raise ValueError("Нужен непустой словарь каталога или таблица через символ |.")
 
     cleaned = {}
     for raw_key, raw_value in parsed.items():
@@ -2309,7 +2343,6 @@ def _parse_catalog_payload(raw_text):
             raise ValueError(f"Некорректный код страны: {key!r}")
         if not isinstance(raw_value, (tuple, list)) or len(raw_value) != 7:
             raise ValueError(f"{key}: ожидается 7 значений (эмодзи, название, префикс, pmin, pmax, цена, код LZT).")
-
         flag, name, prefix, pmin, pmax, price, lzt_country = raw_value
         flag, name, prefix, lzt_country = map(str, (flag, name, prefix, lzt_country))
         if not name.strip() or not prefix.strip() or not lzt_country.strip():
@@ -2321,7 +2354,6 @@ def _parse_catalog_payload(raw_text):
         if pmin < 0 or pmax < pmin or price < 0:
             raise ValueError(f"{key}: проверьте диапазон цен и нашу цену.")
         cleaned[key] = (flag, name.strip(), prefix.strip(), pmin, pmax, price, lzt_country.strip().upper())
-
     return cleaned
 
 
