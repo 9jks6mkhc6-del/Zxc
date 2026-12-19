@@ -310,7 +310,10 @@ MAIN_BOT_USERNAME = ""
 # БАЗА ДАННЫХ
 # =========================================================
 
-DB = "shop.db"
+# На BotHost постоянное хранилище — DATA_DIR (/app/data), иначе база сотрётся при перезапуске.
+_DATA_DIR = os.getenv("DATA_DIR", ".")
+os.makedirs(_DATA_DIR, exist_ok=True)
+DB = os.path.join(_DATA_DIR, "shop.db")
 db_lock = threading.Lock()
 conn = sqlite3.connect(DB, check_same_thread=False)
 cur = conn.cursor()
