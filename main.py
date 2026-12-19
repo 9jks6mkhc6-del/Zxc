@@ -6644,10 +6644,17 @@ if __name__ == "__main__":
             PAYMENT_BOT_USERNAME = payment_bot.get_me().username or ""
             print(f"✅ Payment bot: @{PAYMENT_BOT_USERNAME}")
             payment_bot.remove_webhook()
+            def _payment_polling_loop():
+                while True:
+                    try:
+                        payment_bot.infinity_polling(
+                            skip_pending=True, timeout=30, long_polling_timeout=30
+                        )
+                    except Exception as e:
+                        logger.error(f"Payment bot crashed, restarting in 5s: {e}")
+                        time.sleep(5)
             threading.Thread(
-                target=lambda: payment_bot.infinity_polling(
-                    skip_pending=True, timeout=30, long_polling_timeout=30
-                ),
+                target=_payment_polling_loop,
                 daemon=True,
                 name="payment-bot"
             ).start()
