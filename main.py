@@ -92,23 +92,23 @@ def _replace_with_text(call, text, reply_markup=None):
     )
 
 
-BOT_TOKEN = "8764666132:AAFdHRCQLfR-wZMVxZiB8-3uu8d7kzxdEAw"
+BOT_TOKEN = "ВСТАВЬ_ТОКЕН_ОСНОВНОГО_БОТА"
 # Отдельный бот только для оплаты зеркал. Создайте его через @BotFather.
 # Пользователь из зеркала будет переходить сюда для оплаты, а результат доставки
 # отправляется обратно из зеркала.
-PAYMENT_BOT_TOKEN = "8815419562:AAG1CY0j4eMAdXLYejJJdQSlAmZm29eoA3w"
+PAYMENT_BOT_TOKEN = "ВСТАВЬ_ТОКЕН_ПЛАТЁЖНОГО_БОТА"
 PAYMENT_BOT_USERNAME = "@Oplataeutgubot"
 ADMIN_ID = 7642206568
 ADMIN_USERNAME = "@eutgu"
 
-CRYPTO_PAY_TOKEN = "620502:AA5HTlAicMCWP322ijTviBFffFpeAWuDTqP"
+CRYPTO_PAY_TOKEN = "ВСТАВЬ_CRYPTO_PAY_TOKEN"
 CRYPTO_ASSET = "USDT"
 
 # =========================================================
 # LZT MARKET
 # =========================================================
 
-LZT_API_TOKEN = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzUxMiJ9.eyJzdWIiOjk4NTc1NDksImlzcyI6Imx6dCIsImlhdCI6MTc5NTUzODM5MiwianRpIjoiMTA0MjAxNSIsInNjb3BlIjoiYmFzaWMgcmVhZCBwb3N0IGNvbnZlcnNhdGUgcGF5bWVudCBpbnZvaWNlIGNoYXRib3ggbWFya2V0IiwiZXhwIjoxOTUzMjE4MzkzfQ.sjXNl2JEBuTmKNDEWeWqwLFjtKSVOoXj0gFI1hO2v9kvinKuo0xNu0QY0bZfYKt_X7CStgrOUNHaz6jf1ePTVy7hUYUpnq9DKC21odLU5rKJgrpTovWKqUzBx-q6kajuZ-KC4UjPK7fyiLBxuSsp3r8QfuFjdCTsMD8rBe2Qj5A"
+LZT_API_TOKEN = "ВСТАВЬ_LZT_API_TOKEN"
 LZT_API_BASE = "https://prod-api.lzt.market"
 
 AUTO_DELIVERY = True
