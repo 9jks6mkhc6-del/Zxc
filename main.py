@@ -92,23 +92,23 @@ def _replace_with_text(call, text, reply_markup=None):
     )
 
 
-BOT_TOKEN = "ВСТАВЬ_ТОКЕН_ОСНОВНОГО_БОТА"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 # Отдельный бот только для оплаты зеркал. Создайте его через @BotFather.
 # Пользователь из зеркала будет переходить сюда для оплаты, а результат доставки
 # отправляется обратно из зеркала.
-PAYMENT_BOT_TOKEN = "ВСТАВЬ_ТОКЕН_ПЛАТЁЖНОГО_БОТА"
-PAYMENT_BOT_USERNAME = "@Oplataeutgubot"
-ADMIN_ID = 7642206568
-ADMIN_USERNAME = "@eutgu"
+PAYMENT_BOT_TOKEN = os.getenv("PAYMENT_BOT_TOKEN", "").strip()
+PAYMENT_BOT_USERNAME = os.getenv("PAYMENT_BOT_USERNAME", "")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "")
 
-CRYPTO_PAY_TOKEN = "ВСТАВЬ_CRYPTO_PAY_TOKEN"
+CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
 CRYPTO_ASSET = "USDT"
 
 # =========================================================
 # LZT MARKET
 # =========================================================
 
-LZT_API_TOKEN = "ВСТАВЬ_LZT_API_TOKEN"
+LZT_API_TOKEN = os.getenv("LZT_API_TOKEN", "").strip()
 LZT_API_BASE = "https://prod-api.lzt.market"
 
 AUTO_DELIVERY = True
@@ -538,6 +538,8 @@ except Exception as _catalog_load_error:
 # БОТ
 # =========================================================
 
+if ":" not in BOT_TOKEN:
+    raise SystemExit("❌ Не задана переменная окружения BOT_TOKEN. Добавь её в настройках хостинга (токен из @BotFather).")
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 # Отдельный платёжный бот для покупок из зеркал.
 payment_bot = None
@@ -6624,8 +6626,8 @@ load(true);
 
 
 if __name__ == "__main__":
-    if not BOT_TOKEN or BOT_TOKEN.startswith("ВСТАВЬ"):
-        raise RuntimeError("Укажи BOT_TOKEN")
+    if not BOT_TOKEN or ":" not in BOT_TOKEN:
+        raise RuntimeError("Не задана переменная окружения BOT_TOKEN (токен основного бота из @BotFather)")
     print("=" * 55)
     print("         FIZSHOP BOT")
     print("=" * 55)
