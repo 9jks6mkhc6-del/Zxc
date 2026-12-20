@@ -261,29 +261,6 @@ COUNTRIES = {
 # Единое имя каталога используется обработчиками, клавиатурами и зеркалами.
 CATALOG = COUNTRIES
 
-# =========================================================
-# КЕЙСЫ (случайная страна из набора за фиксированную цену, без автовыдачи)
-# =========================================================
-
-CASES = {
-    # (эмодзи, название, цена, [(ключ_страны, вес), ...])
-    "small": ("📦", "Маленький", 50, [("MM", 1), ("CL", 1), ("US", 1)]),
-    "medium": ("🎁", "Средний", 75, [
-        ("CM", 1), ("CA", 1), ("ID", 1), ("BD", 1), ("GB", 1),
-        ("TH", 1), ("BR", 1), ("UZ", 1), ("DZ", 1), ("IR", 1), ("CU", 1),
-    ]),
-    "big": ("💎", "Большой", 175, [
-        ("CZ", 47), ("JP", 47), ("RU", 1),
-    ]),
-}
-
-# Страна, которой нет в обычном каталоге и которую можно получить
-# только как приз из кейса (не продаётся напрямую).
-CASE_ONLY_COUNTRIES = {
-    "RU": ("🇷🇺", "Россия", "+7", 60, 90, 220, "RU"),
-    "CU": ("🇨🇺", "Куба", "+53", 0, 0, 0, "CU"),
-}
-
 def get_country_info(country_key):
     """Возвращает данные страны из обычного каталога или из призов, доступных только в кейсах."""
     return CATALOG.get(country_key) or CASE_ONLY_COUNTRIES.get(country_key)
@@ -634,12 +611,12 @@ def get_moderators():
 def get_promo(code):
     code = (code or "").strip().upper()
     with db_lock:
-        cur.execute("SELECT code, discount, max_uses, uses, active FROM promo_codes WHERE code=?", (code,))
+        cur.execute("SELECT code, discount, max_uses, uses, active FROM promo_codes WHERE code=? AND COALESCE(kind,'discount')='discount'", (code,))
         return cur.fetchone()
 
 def list_promos():
     with db_lock:
-        cur.execute("SELECT code, discount, max_uses, uses, active FROM promo_codes ORDER BY created DESC")
+        cur.execute("SELECT code, discount, max_uses, uses, active, COALESCE(kind,'discount') FROM promo_codes ORDER BY created DESC")
         return cur.fetchall()
 
 def create_promo(code, discount, max_uses=0):
@@ -728,23 +705,7 @@ def mirror_price(mirror_id, country_key):
     base_price = float(CATALOG[country_key][5])
     return max(1, int(math.ceil(base_price * (1.0 + markup / 100.0))))
 
-def mirror_case_price(mirror_id, case_key):
-    mirror = get_mirror(mirror_id)
-    if not mirror or case_key not in CASES:
-        return None
-    markup = float(mirror[3] or 0)
-    base_price = float(CASES[case_key][2])
-    return max(1, int(math.ceil(base_price * (1.0 + markup / 100.0))))
 
-def _mirror_cases_keyboard(mirror_id):
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    for key, (emoji, name, base_price, prizes) in CASES.items():
-        price = mirror_case_price(mirror_id, key)
-        kb.add(types.InlineKeyboardButton(
-            f"{emoji} {name}  •  {price} ₽", callback_data=f"mcase_open:{mirror_id}:{key}"
-        ))
-    kb.add(types.InlineKeyboardButton("🏠 Главное меню", callback_data=f"mroot:{mirror_id}"))
-    return kb
 
 def refund_stars(user_id, charge_id):
     """Возврат Stars через Bot API основного бота."""
@@ -845,7 +806,7 @@ def _start_mirror_bot(mirror_id, token):
             types.InlineKeyboardButton("💳 Баланс", callback_data=f"mbalance:{mirror_id}"),
             types.InlineKeyboardButton("📋 Заказы", callback_data=f"morders:{mirror_id}")
         )
-        kb.row(types.InlineKeyboardButton("🎰 Mystery Box", callback_data=f"mcases:{mirror_id}"))
+        kb.row(types.InlineKeyboardButton("👥 Рефералы", callback_data=f"mref:{mirror_id}"))
         kb.row(
             types.InlineKeyboardButton("🆘 Поддержка", url=_support_url()),
             types.InlineKeyboardButton("📄 Документация", callback_data=f"mlegal:{mirror_id}")
@@ -1106,7 +1067,7 @@ def _start_mirror_bot(mirror_id, token):
     def _mirror_back_home(call):
         try:
             mirror_bot.edit_message_text(
-                "<b>Главное меню</b>\\n\\nДобро пожаловать! Выберите нужный раздел ниже.",
+                "<b>Главное меню</b>\n\nДобро пожаловать! Выберите нужный раздел ниже.",
                 call.message.chat.id,
                 call.message.message_id,
                 reply_markup=_mirror_menu_for_user(call.from_user.id)
@@ -1114,7 +1075,7 @@ def _start_mirror_bot(mirror_id, token):
         except Exception:
             mirror_bot.send_message(
                 call.message.chat.id,
-                "<b>Главное меню</b>\\n\\nДобро пожаловать! Выберите нужный раздел ниже.",
+                "<b>Главное меню</b>\n\nДобро пожаловать! Выберите нужный раздел ниже.",
                 reply_markup=_mirror_menu_for_user(call.from_user.id)
             )
 
@@ -1291,26 +1252,134 @@ def _start_mirror_bot(mirror_id, token):
             return
         if mid != mirror_id:
             return
-        # Пополнение общего баланса также уводится в отдельный платёжный бот.
-        if not payment_bot or not PAYMENT_BOT_USERNAME:
-            mirror_bot.answer_callback_query(
-                call.id, "Платёжный бот не настроен", show_alert=True
-            )
+        has_stars = bool(payment_bot and PAYMENT_BOT_USERNAME)
+        if not has_stars and not BANKA_API_KEY:
+            mirror_bot.answer_callback_query(call.id, "Способы оплаты не настроены", show_alert=True)
             return
-        url = f"https://t.me/{PAYMENT_BOT_USERNAME.lstrip('@')}?start=deposit_{mirror_id}"
         kb = types.InlineKeyboardMarkup(row_width=1)
-        kb.add(types.InlineKeyboardButton("⭐ Перейти к оплате", url=url))
+        lines = ["💰 <b>Пополнение</b>\n"]
+        if BANKA_API_KEY:
+            kb.add(types.InlineKeyboardButton("🏦 СБП", callback_data=f"msbp:{mirror_id}"))
+            lines.append(f"🏦 СБП — от <b>{_fmt_money(MIN_DEPOSIT_SBP)} ₽</b>, зачисление автоматически.")
+        if has_stars:
+            url = f"https://t.me/{PAYMENT_BOT_USERNAME.lstrip('@')}?start=deposit_{mirror_id}"
+            kb.add(types.InlineKeyboardButton("⭐ Telegram Stars", url=url))
+            lines.append(f"⭐ Stars — от <b>{MIN_DEPOSIT_STARS}</b>, оплата в платёжном боте.")
+        kb.add(types.InlineKeyboardButton("🎟 Бонус-промокод", callback_data=f"mbonus:{mirror_id}"))
         kb.add(types.InlineKeyboardButton("◀️ Профиль", callback_data=f"mprofile:{mirror_id}"))
         try:
             mirror_bot.edit_message_text(
-                "💰 <b>Пополнение</b>\\n\\n"
-                f"⭐ Можно пополнить на любое количество Stars от <b>{MIN_DEPOSIT_STARS}</b>.\\n"
-                "Нажмите кнопку ниже — в платёжном боте можно будет ввести свою сумму.",
+                "\n".join(lines) + "\n" + bonus_info_text(call.from_user.id) + "\nВыберите способ:",
                 call.message.chat.id, call.message.message_id, reply_markup=kb
             )
         except Exception:
             pass
         mirror_bot.answer_callback_query(call.id)
+
+    def _mirror_bonus_code_input(message):
+        ok, text = activate_bonus_code(message.from_user.id, message.text or "")
+        mirror_bot.send_message(message.chat.id, text)
+
+    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("mbonus:"))
+    def mirror_bonus_code(call):
+        try:
+            mid = int(call.data.split(":", 1)[1])
+        except Exception:
+            return
+        if mid != mirror_id:
+            return
+        mirror_bot.answer_callback_query(call.id)
+        mirror_bot.send_message(call.from_user.id, "🎟 <b>Бонус-промокод</b>\n\nОтправьте промокод одним сообщением.")
+        mirror_bot.register_next_step_handler_by_chat_id(call.from_user.id, _mirror_bonus_code_input)
+
+    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("mref:"))
+    def mirror_referrals(call):
+        try:
+            mid = int(call.data.split(":", 1)[1])
+        except Exception:
+            return
+        if mid != mirror_id:
+            return
+        key = f"m{mirror_id}"
+        if key not in _bot_usernames:
+            _bot_usernames[key] = mirror_bot.get_me().username
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data=f"mroot:{mirror_id}"))
+        text = ref_screen_text(call.from_user.id, _bot_usernames[key])
+        try:
+            mirror_bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb)
+        except Exception:
+            mirror_bot.send_message(call.message.chat.id, text, reply_markup=kb)
+        mirror_bot.answer_callback_query(call.id)
+
+    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("msbp:"))
+    def mirror_sbp_menu(call):
+        try:
+            mid = int(call.data.split(":", 1)[1])
+        except Exception:
+            return
+        if mid != mirror_id:
+            return
+        if not BANKA_API_KEY:
+            mirror_bot.answer_callback_query(call.id, "❌ СБП не настроен", show_alert=True)
+            return
+        try:
+            mirror_bot.edit_message_text(
+                _sbp_menu_text(), call.message.chat.id, call.message.message_id,
+                reply_markup=sbp_amount_keyboard(f"msbpa:{mirror_id}", f"msbpc:{mirror_id}", f"mdeposit:{mirror_id}"))
+        except Exception:
+            pass
+        mirror_bot.answer_callback_query(call.id)
+
+    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("msbpa:"))
+    def mirror_sbp_pick(call):
+        try:
+            _, mid_s, amount_s = call.data.split(":")
+            mid, amount = int(mid_s), float(amount_s)
+        except Exception:
+            return
+        if mid != mirror_id:
+            return
+        mirror_bot.answer_callback_query(call.id)
+        err = sbp_send_invoice(mirror_bot, call.message.chat.id, call.from_user.id, amount,
+                               mirror_id, f"msbpk:{mirror_id}", f"msbp:{mirror_id}")
+        if err:
+            mirror_bot.send_message(call.message.chat.id, f"❌ {err}")
+
+    def _mirror_sbp_custom_amount(message):
+        uid = message.from_user.id
+        amount = sbp_parse_amount(message.text)
+        if amount is None or amount < MIN_DEPOSIT_SBP:
+            mirror_bot.send_message(uid, f"❌ Введите сумму числом, не меньше {_fmt_money(MIN_DEPOSIT_SBP)} ₽.")
+            mirror_bot.register_next_step_handler_by_chat_id(uid, _mirror_sbp_custom_amount)
+            return
+        err = sbp_send_invoice(mirror_bot, uid, uid, amount, mirror_id, f"msbpk:{mirror_id}", f"msbp:{mirror_id}")
+        if err:
+            mirror_bot.send_message(uid, f"❌ {err}")
+
+    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("msbpc:"))
+    def mirror_sbp_custom(call):
+        try:
+            mid = int(call.data.split(":", 1)[1])
+        except Exception:
+            return
+        if mid != mirror_id:
+            return
+        mirror_bot.answer_callback_query(call.id)
+        mirror_bot.send_message(call.from_user.id,
+                                f"🏦 <b>Своя сумма</b>\n\nВведите сумму в рублях от <b>{_fmt_money(MIN_DEPOSIT_SBP)}</b>.")
+        mirror_bot.register_next_step_handler_by_chat_id(call.from_user.id, _mirror_sbp_custom_amount)
+
+    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("msbpk:"))
+    def mirror_sbp_check(call):
+        try:
+            _, mid_s, pid = call.data.split(":", 2)
+            mid = int(mid_s)
+        except Exception:
+            return
+        if mid != mirror_id:
+            return
+        sbp_check_answer(mirror_bot, call, pid)
 
     @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("mlegal:"))
     def mirror_legal(call):
@@ -1637,6 +1706,14 @@ def _start_mirror_bot(mirror_id, token):
         if not mirror or not mirror[4]:
             mirror_bot.send_message(message.chat.id, "❌ Сервис временно недоступен.")
             return
+        _is_new = not user_known(message.from_user.id)
+        _parts = (message.text or "").split(maxsplit=1)
+        _payload = _parts[1].strip() if len(_parts) > 1 else ""
+        if _is_new:
+            add_user(message.from_user.id)
+            if _payload.startswith("ref_"):
+                set_referrer(message.from_user.id, _payload[4:])
+        register_mirror_user(mirror_id, message.from_user)
         _mirror_send_main_menu(message.chat.id, message.from_user.id)
 
     @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("mroot:"))
@@ -1748,118 +1825,8 @@ def _start_mirror_bot(mirror_id, token):
             reply_markup=_mirror_search_results_keyboard(mirror_id, matches)
         )
 
-    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("mcases:"))
-    def mirror_cases_menu(call):
-        try:
-            mid = int(call.data.split(":", 1)[1])
-        except Exception:
-            mirror_bot.answer_callback_query(call.id, "❌ Ошибка", show_alert=True)
-            return
-        if mid != mirror_id:
-            return
-        try:
-            mirror_bot.delete_message(call.message.chat.id, call.message.message_id)
-        except Exception:
-            pass
-        mirror_bot.send_message(
-            call.message.chat.id,
-            "🎰 <b>Mystery Box</b>\n\n"
-            "Оплачиваете фиксированную цену и получаете случайный Telegram-аккаунт "
-            "из набора стран, привязанного к Mystery Box.\n\n"
-            "Выберите Mystery Box:",
-            reply_markup=_mirror_cases_keyboard(mirror_id)
-        )
-        mirror_bot.answer_callback_query(call.id)
 
-    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("mcase_open:"))
-    def mirror_case_open(call):
-        try:
-            _, mid_s, key = call.data.split(":", 2)
-            mid = int(mid_s)
-        except Exception:
-            mirror_bot.answer_callback_query(call.id, "❌ Ошибка", show_alert=True)
-            return
-        if mid != mirror_id or key not in CASES:
-            mirror_bot.answer_callback_query(call.id, "❌ Mystery Box не найден", show_alert=True)
-            return
-        emoji, name, base_price, prizes = CASES[key]
-        price = mirror_case_price(mirror_id, key)
-        bal = get_balance(call.from_user.id)
-        kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton(f"✅ Открыть за {price} ₽", callback_data=f"mcase_confirm:{mirror_id}:{key}"))
-        kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data=f"mcases:{mirror_id}"))
-        text = (
-            f"{emoji} <b>Mystery Box «{name}»</b>\n\n"
-            f"🎲 Возможные призы:\n{_case_countries_text(key)}\n\n"
-            f"╰━━━━━━━━━━━━━━━━━━╯\n"
-            f"💰 Цена: <b>{price} ₽</b>\n"
-            f"💳 Баланс: <b>{bal:.2f} ₽</b>"
-        )
-        try:
-            mirror_bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb)
-        except Exception:
-            mirror_bot.send_message(call.message.chat.id, text, reply_markup=kb)
-        mirror_bot.answer_callback_query(call.id)
 
-    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("mcase_confirm:"))
-    def mirror_case_confirm(call):
-        try:
-            _, mid_s, key = call.data.split(":", 2)
-            mid = int(mid_s)
-        except Exception:
-            mirror_bot.answer_callback_query(call.id, "❌ Ошибка", show_alert=True)
-            return
-        if mid != mirror_id or key not in CASES:
-            mirror_bot.answer_callback_query(call.id, "❌ Mystery Box не найден", show_alert=True)
-            return
-
-        try:
-            price = mirror_case_price(mirror_id, key)
-            user_id = call.from_user.id
-            chat_id = call.message.chat.id
-
-            if not price:
-                mirror_bot.answer_callback_query(call.id, "❌ Сервис временно недоступен", show_alert=True)
-                return
-
-            balance = get_balance(user_id)
-            if balance < price:
-                need = price - balance
-                kb = types.InlineKeyboardMarkup(row_width=1)
-                kb.add(types.InlineKeyboardButton("💰 Пополнить баланс", callback_data=f"mdeposit:{mirror_id}"))
-                kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data=f"mcases:{mirror_id}"))
-                text = (
-                    f"❌ <b>Недостаточно средств</b>\n\n"
-                    f"💰 Цена: <b>{price} ₽</b>\n"
-                    f"💳 Баланс: <b>{balance:.2f} ₽</b>\n"
-                    f"Не хватает: <b>{need:.2f} ₽</b>"
-                )
-                try:
-                    mirror_bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=kb)
-                except Exception:
-                    mirror_bot.send_message(chat_id, text, reply_markup=kb)
-                mirror_bot.answer_callback_query(call.id)
-                return
-
-            mirror_bot.answer_callback_query(call.id, "🎰 Открываем Mystery Box...")
-            try:
-                mirror_bot.edit_message_text(
-                    "🎰 <b>Открываем Mystery Box...</b>",
-                    chat_id, call.message.message_id
-                )
-            except Exception:
-                pass
-
-            def run_case():
-                mirror_execute_case_purchase(mirror_bot, mirror_id, user_id, chat_id, key, price)
-
-            threading.Thread(target=run_case, daemon=True).start()
-        except Exception as e:
-            notify_admin_error(f"mirror_case_confirm (зеркало #{mirror_id})", e)
-            try:
-                mirror_bot.answer_callback_query(call.id, "❌ Ошибка сервиса, попробуйте ещё раз", show_alert=True)
-            except Exception:
-                pass
 
     @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("mbuy:"))
     def mirror_buy(call):
@@ -2310,11 +2277,17 @@ def mirror_execute_purchase(mbot, mirror_id, user_id, chat_id, country_key, pric
             )
             conn.commit()
 
+        ref_reward(user_id, price)
+
         # --- 6.1 Начисляем владельцу зеркала его долю наценки ---
         owner_id = int(mirror_row[6]) if mirror_row else 0
         markup_earning = round(price - float(base_price), 2)
         if owner_id and markup_earning > 0:
             add_partner_earnings(owner_id, markup_earning)
+            notify_owner(owner_id,
+                         f"💸 <b>Продажа в зеркале «{mirror_row[1]}»</b>\n\n🌍 {flag} {name}\n"
+                         f"💰 {price:g} ₽ · ваш доход <b>+{markup_earning:g} ₽</b>\n"
+                         f"👤 покупатель <code>{user_id}</code>\n\n<i>Отключить: /notify off</i>")
 
         # --- 7. Сообщаем покупателю — с рабочими кнопками ---
         step = "отправка результата"
@@ -2373,107 +2346,6 @@ def mirror_execute_purchase(mbot, mirror_id, user_id, chat_id, country_key, pric
             pass
         return False, None
 
-def mirror_execute_case_purchase(mbot, mirror_id, user_id, chat_id, case_key, price):
-    """
-    Открытие кейса в зеркале: без автовыдачи. Списывает цену (с учётом наценки
-    зеркала), выбирает случайный приз (с учётом весов) и ставит заказ в очередь
-    на ручную выдачу администратором. Владельцу зеркала начисляется его доля наценки.
-    """
-    try:
-        if case_key not in CASES:
-            raise ValueError(f"неизвестный кейс {case_key}")
-        case_emoji, case_name, base_price, prizes = CASES[case_key]
-        price = float(price)
-
-        with db_lock:
-            cur.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?",
-                (price, user_id, price)
-            )
-            debited = cur.rowcount == 1
-            if debited:
-                conn.commit()
-            else:
-                conn.rollback()
-        if not debited:
-            mbot.send_message(
-                chat_id,
-                "❌ <b>Недостаточно средств.</b>\nПополните баланс и попробуйте снова.",
-                reply_markup=_mirror_purchase_nav(mirror_id)
-            )
-            return False, None
-
-        countries = [c for c, w in prizes]
-        weights = [w for c, w in prizes]
-        country_key = random.choices(countries, weights=weights, k=1)[0]
-        flag, name, prefix, pmin, pmax, our_price, lolz_country = get_country_info(country_key)
-
-        mirror_row = get_mirror(mirror_id)
-        mirror_markup = float(mirror_row[3] or 0) if mirror_row else 0.0
-        with db_lock:
-            cur.execute(
-                """INSERT INTO orders
-                   (user_id, product_id, item_id, price, status, created, country_key,
-                    lolz_item_id, phone, mirror_id, mirror_markup, source_price)
-                   VALUES (?, 0, 0, ?, 'pending', ?, ?, '', '', ?, ?, ?)""",
-                (user_id, price, int(time.time()), country_key,
-                 mirror_id, mirror_markup, float(base_price))
-            )
-            order_id = cur.lastrowid
-            conn.commit()
-
-        owner_id = int(mirror_row[6]) if mirror_row else 0
-        markup_earning = round(price - float(base_price), 2)
-        if owner_id and markup_earning > 0:
-            add_partner_earnings(owner_id, markup_earning)
-
-        kb = types.InlineKeyboardMarkup(row_width=1)
-        kb.add(types.InlineKeyboardButton("📋 Мои заказы", callback_data=f"morders:{mirror_id}"))
-        kb.add(types.InlineKeyboardButton("🆘 Поддержка", url=_support_url()))
-        kb.add(types.InlineKeyboardButton("🏠 Главное меню", callback_data=f"mroot:{mirror_id}"))
-
-        mbot.send_message(
-            chat_id,
-            f"🎁 <b>Mystery Box «{case_name}» открыт!</b>\n\n"
-            f"🌍 Приз: <b>{flag} {name}</b>\n"
-            f"📦 Заказ: <b>#{order_id}</b>\n\n"
-            f"💸 Потрачено: <b>{price:g} ₽</b>\n"
-            f"💳 Остаток: <b>{get_balance(user_id):.2f} ₽</b>\n\n"
-            f"⏳ Аккаунт выдаст администратор вручную, ожидайте.",
-            reply_markup=kb
-        )
-
-        try:
-            username = f"@{mbot.get_chat(user_id).username}" if mbot.get_chat(user_id).username else f"ID {user_id}"
-            bot.send_message(
-                ADMIN_ID,
-                f"🎰 <b>Призы рандом · Mystery Box «{case_name}» #{order_id} (зеркало #{mirror_id})</b>\n\n"
-                f"👤 {username} (ID {user_id})\n"
-                f"🌍 Выпало: {flag} {name}\n"
-                f"💰 Оплачено: {price:g} ₽" +
-                (f"\n🪞 {mirror_row[1]} (+{mirror_markup:g}%)" if mirror_row else "") +
-                f"\n\n⚠️ Требуется ручная выдача аккаунта."
-            )
-        except Exception:
-            pass
-
-        return True, order_id
-
-    except Exception as e:
-        notify_admin_error(f"Зеркало #{mirror_id}: сбой открытия кейса «{case_key}»", e)
-        try:
-            change_balance(user_id, price)
-        except Exception:
-            pass
-        try:
-            mbot.send_message(
-                chat_id,
-                "❌ Ошибка при открытии Mystery Box. Средства возвращены на баланс.",
-                reply_markup=_mirror_purchase_nav(mirror_id)
-            )
-        except Exception:
-            pass
-        return False, None
 
 # =========================================================
 # CRYPTO PAY API
@@ -2525,7 +2397,7 @@ def main_menu():
         _custom_emoji_button("Баланс", "balance", "6082571236221655509"),
         _custom_emoji_button("Заказы", "orders", "6082281261504666830"),
     )
-    kb.row(types.InlineKeyboardButton("🎰 Mystery Box", callback_data="cases_menu"))
+    kb.row(types.InlineKeyboardButton("👥 Рефералы", callback_data="referrals"))
     kb.row(
         _custom_emoji_button("Поддержка", "support", "5776159202649051327")
     )
@@ -2549,7 +2421,8 @@ def admin_menu():
     kb.row(types.InlineKeyboardButton("📱 Изменить каталог", callback_data="admin_catalog_edit"))
     kb.row(types.InlineKeyboardButton("🪞 Зеркала", callback_data="admin_mirrors"))
     kb.row(types.InlineKeyboardButton("👮 Модераторы", callback_data="admin_moderators"))
-    kb.row(types.InlineKeyboardButton("🎟 Промокоды", callback_data="admin_promos"))
+    kb.row(types.InlineKeyboardButton("🎟 Промокоды", callback_data="admin_promos"),
+           types.InlineKeyboardButton("👥 Рефералы", callback_data="admin_ref"))
     pending_count = len(get_pending_withdraw_requests())
     label = f"📥 Заявки ({pending_count})" if pending_count else "📥 Заявки"
     kb.row(types.InlineKeyboardButton(label, callback_data="admin_withdrawals"))
@@ -2560,6 +2433,9 @@ def deposit_menu():
     kb = types.InlineKeyboardMarkup(row_width=1)
     kb.row(types.InlineKeyboardButton("⭐ Telegram Stars", callback_data="stars_menu"))
     kb.row(types.InlineKeyboardButton("🪙 USDT", callback_data="crypto_menu"))
+    if BANKA_API_KEY:
+        kb.row(types.InlineKeyboardButton("🏦 СБП", callback_data="sbp_menu"))
+    kb.row(types.InlineKeyboardButton("🎟 Бонус-промокод", callback_data="bonus_code"))
     kb.row(types.InlineKeyboardButton("◀️ Назад", callback_data="home"))
     return kb
 
@@ -2642,22 +2518,7 @@ def search_results_keyboard(matches):
     kb.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
     return kb
 
-def cases_keyboard():
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    for key, (emoji, name, price, prizes) in CASES.items():
-        kb.add(types.InlineKeyboardButton(
-            f"{emoji} {name}  •  {price} ₽", callback_data=f"case_open:{key}"
-        ))
-    kb.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-    return kb
 
-def _case_countries_text(case_key):
-    _, _, _, prizes = CASES[case_key]
-    lines = []
-    for country_key, weight in prizes:
-        flag, name, *_ = get_country_info(country_key)
-        lines.append(f"{flag} {name}")
-    return "\n".join(lines)
 
 # =========================================================
 # СТАРТ
@@ -2666,9 +2527,12 @@ def _case_countries_text(case_key):
 @bot.message_handler(commands=["start"])
 def start(message):
     try:
+        _is_new = not user_known(message.from_user.id)
         add_user(message.from_user.id)
         parts = (message.text or "").split(maxsplit=1)
         payload = parts[1].strip() if len(parts) > 1 else ""
+        if _is_new and payload.startswith("ref_"):
+            set_referrer(message.from_user.id, payload[4:])
 
         # Покупка из зеркала теперь обрабатывается отдельным платёжным ботом.
         if payload.startswith("mbuy_"):
@@ -2811,161 +2675,9 @@ def tg_search_query(m):
 # КЕЙСЫ
 # =========================================================
 
-@bot.callback_query_handler(func=lambda call: call.data == "cases_menu")
-def cases_menu(call):
-    try:
-        bot.delete_message(call.message.chat.id, call.message.message_id)
-    except Exception:
-        pass
-    bot.send_message(
-        call.message.chat.id,
-        "🎰 <b>Mystery Box</b>\n\n"
-        "Оплачиваете фиксированную цену и получаете случайный Telegram-аккаунт "
-        "из набора стран, привязанного к Mystery Box.\n\n"
-        "Выберите Mystery Box:",
-        reply_markup=cases_keyboard()
-    )
-    bot.answer_callback_query(call.id)
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("case_open:"))
-def case_open(call):
-    key = call.data.split(":", 1)[1]
-    if key not in CASES:
-        bot.answer_callback_query(call.id, "❌ Mystery Box не найден", show_alert=True)
-        return
-    emoji, name, price, prizes = CASES[key]
-    bal = get_balance(call.from_user.id)
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton(f"✅ Открыть за {price} ₽", callback_data=f"case_confirm:{key}"))
-    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="cases_menu"))
-    bot.edit_message_text(
-        f"{emoji} <b>Mystery Box «{name}»</b>\n\n"
-        f"🎲 Возможные призы:\n{_case_countries_text(key)}\n\n"
-        f"╰━━━━━━━━━━━━━━━━━━╯\n"
-        f"💰 Цена: <b>{price} ₽</b>\n"
-        f"💳 Баланс: <b>{bal:.2f} ₽</b>",
-        call.message.chat.id, call.message.message_id,
-        reply_markup=kb
-    )
-    bot.answer_callback_query(call.id)
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("case_confirm:"))
-def case_confirm(call):
-    key = call.data.split(":", 1)[1]
-    if key not in CASES:
-        bot.answer_callback_query(call.id, "❌ Mystery Box не найден", show_alert=True)
-        return
 
-    emoji, name, price, prizes = CASES[key]
-    user_id = call.from_user.id
-    bal = get_balance(user_id)
-
-    if bal < price:
-        need = price - bal
-        kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton("💰 Пополнить баланс", callback_data="deposit"))
-        kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="cases_menu"))
-        bot.edit_message_text(
-            f"❌ <b>Недостаточно средств</b>\n\n"
-            f"💰 Цена: <b>{price} ₽</b>\n"
-            f"💳 Баланс: <b>{bal:.2f} ₽</b>\n"
-            f"Не хватает: <b>{need:.2f} ₽</b>",
-            call.message.chat.id, call.message.message_id, reply_markup=kb
-        )
-        return
-
-    bot.edit_message_text(
-        "🎰 <b>Открываем Mystery Box...</b>",
-        call.message.chat.id, call.message.message_id
-    )
-    bot.answer_callback_query(call.id)
-
-    try:
-        _process_case_purchase(user_id, call.message.chat.id, call.message.message_id, key)
-    except Exception as e:
-        logger.error(f"case open error: {e}")
-        kb_back = types.InlineKeyboardMarkup()
-        kb_back.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-        try:
-            bot.send_message(user_id,
-                "❌ Ошибка при открытии Mystery Box. Деньги не списаны. Попробуйте позже.",
-                reply_markup=kb_back)
-        except:
-            pass
-
-def _process_case_purchase(user_id, chat_id, message_id, case_key):
-    """Открытие кейса: списывает цену, выбирает случайный приз (с учётом весов) и
-    ставит заказ в очередь на ручную выдачу администратором (без автовыдачи)."""
-    case_emoji, case_name, case_price, prizes = CASES[case_key]
-    countries = [c for c, w in prizes]
-    weights = [w for c, w in prizes]
-    country_key = random.choices(countries, weights=weights, k=1)[0]
-    flag, name, prefix, pmin, pmax, our_price, lolz_country = get_country_info(country_key)
-
-    kb_home = types.InlineKeyboardMarkup()
-    kb_home.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-
-    def send_err(text):
-        try:
-            bot.send_message(chat_id, text, reply_markup=kb_home)
-        except:
-            pass
-
-    with db_lock:
-        cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?",
-                    (case_price, user_id, case_price))
-        if cur.rowcount != 1:
-            conn.rollback()
-            send_err("❌ Недостаточно средств или ошибка списания.")
-            return
-        cur.execute("""INSERT INTO orders
-            (user_id, product_id, item_id, price, status, created, country_key, lolz_item_id, phone)
-            VALUES (?, 0, 0, ?, 'pending', ?, ?, '', '')""",
-            (user_id, case_price, int(time.time()), country_key))
-        order_id = cur.lastrowid
-        conn.commit()
-
-    kb_result = types.InlineKeyboardMarkup()
-    kb_result.add(types.InlineKeyboardButton("📋 Мои заказы", callback_data="orders"))
-    kb_result.add(types.InlineKeyboardButton("🆘 Поддержка", callback_data="support"))
-    kb_result.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-
-    new_bal = get_balance(user_id)
-    try:
-        anim = bot.send_message(chat_id, f"{case_emoji} <b>Открываем Mystery Box «{case_name}»...</b>")
-        time.sleep(0.8)
-        bot.edit_message_text(
-            "🎉 <b>Приз выпал!</b>",
-            chat_id, anim.message_id
-        )
-        time.sleep(0.5)
-        bot.delete_message(chat_id, anim.message_id)
-    except Exception:
-        pass
-
-    bot.send_message(
-        chat_id,
-        f"🎁 <b>Mystery Box «{case_name}» открыт!</b>\n\n"
-        f"🌍 Приз: <b>{flag} {name}</b>\n"
-        f"📦 Заказ: <b>#{order_id}</b>\n\n"
-        f"💸 Потрачено: <b>{case_price} ₽</b>\n"
-        f"💳 Остаток: <b>{new_bal:.2f} ₽</b>\n\n"
-        f"⏳ Аккаунт выдаст администратор вручную, ожидайте.",
-        reply_markup=kb_result
-    )
-
-    try:
-        username = f"@{bot.get_chat(user_id).username}" if bot.get_chat(user_id).username else f"ID {user_id}"
-        bot.send_message(
-            ADMIN_ID,
-            f"🎰 <b>Призы рандом · Mystery Box «{case_name}» #{order_id}</b>\n\n"
-            f"👤 {username} (ID {user_id})\n"
-            f"🌍 Выпало: {flag} {name}\n"
-            f"💰 Оплачено: {case_price} ₽\n\n"
-            f"⚠️ Требуется ручная выдача аккаунта."
-        )
-    except:
-        pass
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("tg_buy:"))
 def tg_buy_confirm(call):
@@ -3208,6 +2920,7 @@ def _process_lolz_purchase(user_id, chat_id, message_id, country_key, sale_price
             (user_id, str(target_id), phone, target_price, sale_price, now_str))
         conn.commit()
 
+    ref_reward(user_id, sale_price)
     kb_result = types.InlineKeyboardMarkup()
     kb_result.add(types.InlineKeyboardButton("📋 Мои заказы", callback_data="orders"))
     kb_result.add(types.InlineKeyboardButton("⭐ Оставить отзыв", callback_data=f"review:{order_id}"))
@@ -3598,8 +3311,9 @@ def deposit(call):
     bot.edit_message_text(
         f"💰 <b>Пополнение баланса</b>\n\n"
         f"⭐ Stars: от {MIN_DEPOSIT_STARS} ₽\n"
-        f"🪙 Crypto: от {MIN_DEPOSIT_CRYPTO} USDT\n\n"
-        f"Выберите способ:",
+        f"🪙 Crypto: от {MIN_DEPOSIT_CRYPTO} USDT\n"
+        + (f"🏦 СБП: от {_fmt_money(MIN_DEPOSIT_SBP)} ₽\n" if BANKA_API_KEY else "")
+        + bonus_info_text(call.from_user.id) + f"\nВыберите способ:",
         call.message.chat.id, call.message.message_id, reply_markup=deposit_menu()
     )
 
@@ -3722,8 +3436,8 @@ if payment_bot:
                 payment_deposit_state[message.from_user.id] = mirror_id
                 payment_bot.send_message(
                     message.chat.id,
-                    f"⭐ <b>Пополнение баланса</b>\\n\\n"
-                    f"Введите любое целое количество Stars от <b>{MIN_DEPOSIT_STARS}</b>.\\n"
+                    f"⭐ <b>Пополнение баланса</b>\n\n"
+                    f"Введите любое целое количество Stars от <b>{MIN_DEPOSIT_STARS}</b>.\n"
                     "Например: <code>37</code>"
                 )
             except Exception as e:
@@ -3804,12 +3518,12 @@ if payment_bot:
                     )
                     conn.commit()
 
-                change_balance(deposit_user_id, amount)
+                announce_bonus_later(deposit_user_id, credit_deposit(deposit_user_id, amount))
                 new_balance = get_balance(deposit_user_id)
                 payment_bot.send_message(
                     message.chat.id,
-                    f"✅ <b>Баланс пополнен!</b>\\n\\n"
-                    f"⭐ Зачислено: <b>{amount} Stars</b>\\n"
+                    f"✅ <b>Баланс пополнен!</b>\n\n"
+                    f"⭐ Зачислено: <b>{amount} Stars</b>\n"
                     f"💳 Новый баланс: <b>{new_balance:.2f} ₽</b>"
                 )
 
@@ -3818,8 +3532,8 @@ if payment_bot:
                     try:
                         mirror_bot_instance.send_message(
                             deposit_user_id,
-                            f"✅ <b>Баланс пополнен</b>\\n\\n"
-                            f"⭐ Зачислено: <b>{amount} Stars</b>\\n"
+                            f"✅ <b>Баланс пополнен</b>\n\n"
+                            f"⭐ Зачислено: <b>{amount} Stars</b>\n"
                             f"💳 Баланс: <b>{new_balance:.2f} ₽</b>"
                         )
                     except Exception as e:
@@ -4096,7 +3810,7 @@ def stars_success(message):
         cur.execute("INSERT INTO payments (user_id, payment_id, amount, currency, status, created) VALUES (?, ?, ?, ?, ?, ?)",
                     (user_id, payment_id, amount, "XTR", "paid", int(time.time())))
         conn.commit()
-    change_balance(user_id, amount)
+    announce_bonus_later(user_id, credit_deposit(user_id, amount))
     bot.send_message(user_id,
         f"✅ <b>Оплата получена!</b>\n\n⭐ {payment.total_amount} звёзд\n💰 Зачислено: <b>{amount:.2f} ₽</b>\n💳 Баланс: <b>{get_balance(user_id):.2f} ₽</b>",
         reply_markup=main_menu()
@@ -4166,11 +3880,289 @@ def check_crypto(call):
             return
         cur.execute("UPDATE payments SET status='paid' WHERE payment_id=?", (invoice_id,))
         conn.commit()
-    change_balance(user_id, amount)
+    announce_bonus_later(user_id, credit_deposit(user_id, amount))
     bot.answer_callback_query(call.id, "✅ Оплата подтверждена!")
     bot.send_message(user_id,
         f"✅ <b>Оплата получена!</b>\n\n🪙 {amount} USDT зачислено\n💳 Баланс: <b>{get_balance(user_id):.2f} ₽</b>",
         reply_markup=main_menu())
+
+# =========================================================
+# 🏦 СБП (banka.bot) — пополнение баланса в основном боте и зеркалах
+# Доки: https://docs.banka.bot/
+# Переменные окружения: BANKA_API_KEY (bk_live_...), BANKA_WEBHOOK_SECRET (необязательно),
+# MIN_DEPOSIT_SBP (по умолчанию 50). Зачисление идёт и по вебхуку, и фоновой проверкой каждые 15 сек.
+# =========================================================
+
+BANKA_API_KEY = os.getenv("BANKA_API_KEY", "").strip()
+BANKA_WEBHOOK_SECRET = os.getenv("BANKA_WEBHOOK_SECRET", "").strip()
+BANKA_METHOD = os.getenv("BANKA_METHOD", "sbp").strip()   # пусто = пусть плательщик выберет сам
+BANKA_API = os.getenv("BANKA_API_URL", "https://api.banka.bot/v1").rstrip("/")
+try:
+    MIN_DEPOSIT_SBP = float(os.getenv("MIN_DEPOSIT_SBP", "50") or 50)
+except ValueError:
+    MIN_DEPOSIT_SBP = 50.0
+SBP_AMOUNTS = [100, 250, 500, 1000, 2000, 5000]
+
+_SBP_ERRORS = {
+    "amount_not_supported": "Эта сумма не поддерживается, выберите другую.",
+    "method_unavailable": "СБП сейчас недоступен, попробуйте позже.",
+    "payments_closed": "Приём платежей временно закрыт.",
+    "limit_exceeded": "Превышен лимит платежей, попробуйте позже.",
+    "rate_limited": "Слишком много запросов, подождите минуту.",
+    "unauthorized": "Платёжный сервис не настроен (неверный ключ).",
+}
+
+
+class SbpError(Exception):
+    pass
+
+
+def _sbp_headers(idem=None):
+    h = {"Authorization": f"Bearer {BANKA_API_KEY}", "Content-Type": "application/json"}
+    if idem:
+        h["Idempotency-Key"] = idem
+    return h
+
+
+def _fmt_money(v):
+    v = float(v)
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def sbp_create(user_id, amount, mirror_id=None):
+    """Создаёт платёж в banka.bot. Возвращает (payment_id, payment_url, amount_total)."""
+    if not BANKA_API_KEY:
+        raise SbpError("СБП не настроен.")
+    amount = round(float(amount), 2)
+    if amount < MIN_DEPOSIT_SBP:
+        raise SbpError(f"Минимальная сумма — {_fmt_money(MIN_DEPOSIT_SBP)} ₽.")
+    if amount > 1_000_000:
+        raise SbpError("Слишком большая сумма.")
+    body = {"amount": amount, "currency": "RUB", "payer": {"user_id": str(user_id)}}
+    if BANKA_METHOD:
+        body["method"] = BANKA_METHOD
+    base = globals().get("WEBAPP_URL", "") or ""
+    if BANKA_WEBHOOK_SECRET and base.startswith("https://"):
+        body["callback_url"] = base.rstrip("/") + "/banka/webhook"
+    try:
+        r = requests.post(f"{BANKA_API}/payments", json=body, timeout=20,
+                          headers=_sbp_headers(str(__import__("uuid").uuid4())))
+        data = r.json()
+    except Exception as e:
+        logger.error(f"SBP create network error: {e}")
+        raise SbpError("Не удалось связаться с платёжным сервисом, попробуйте ещё раз.")
+    if r.status_code not in (200, 201) or "payment_id" not in data:
+        code = data.get("error", "") if isinstance(data, dict) else ""
+        logger.error(f"SBP create failed {r.status_code}: {data}")
+        if code in ("unauthorized", "payments_closed"):
+            try:
+                notify_admin_error("СБП: создание платежа", Exception(f"{code}: {data.get('message')}"))
+            except Exception:
+                pass
+        raise SbpError(_SBP_ERRORS.get(code, "Не удалось создать платёж, попробуйте позже."))
+    pid = str(data["payment_id"])
+    tag = f"SBP:m{mirror_id}" if mirror_id else "SBP"
+    with db_lock:
+        cur.execute(
+            "INSERT OR IGNORE INTO payments (user_id, payment_id, amount, currency, status, created) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, pid, amount, tag, "pending", int(time.time())))
+        conn.commit()
+    total = float(data.get("amount_total") or amount)
+    return pid, data.get("payment_url"), total
+
+
+def _sbp_notify(user_id, tag, amount):
+    text = (f"✅ <b>Оплата получена!</b>\n\n🏦 СБП\n💰 Зачислено: <b>{_fmt_money(amount)} ₽</b>\n"
+            f"💳 Баланс: <b>{get_balance(user_id):.2f} ₽</b>")
+    sender = bot
+    if tag.startswith("SBP:m"):
+        try:
+            inst = mirror_instances.get(int(tag[5:]))
+            if inst:
+                sender = inst
+        except Exception:
+            pass
+    try:
+        sender.send_message(user_id, text)
+    except Exception:
+        if sender is not bot:
+            try:
+                bot.send_message(user_id, text)
+            except Exception:
+                pass
+
+
+def sbp_apply(p):
+    """Применяет состояние платежа из API/вебхука. Деньги зачисляются ровно один раз."""
+    pid = str((p or {}).get("payment_id") or "")
+    st = str((p or {}).get("status") or "").lower()
+    if not pid:
+        return None
+    with db_lock:
+        cur.execute("SELECT user_id, amount, status, currency FROM payments WHERE payment_id=?", (pid,))
+        row = cur.fetchone()
+        if not row or not str(row[3]).startswith("SBP"):
+            return None
+        uid, amount, old, tag = row
+        if old == "paid":
+            return "paid"
+        if st == "paid":
+            cur.execute("UPDATE payments SET status='paid' WHERE payment_id=? AND status!='paid'", (pid,))
+            won = cur.rowcount == 1
+            conn.commit()
+        elif st in ("expired", "cancelled", "failed", "underpaid"):
+            cur.execute("UPDATE payments SET status=? WHERE payment_id=? AND status='pending'", (st, pid))
+            conn.commit()
+            won = False
+        else:
+            return st or "pending"
+    if st == "paid" and won:
+        _res = credit_deposit(uid, amount)
+        _sbp_notify(uid, tag, amount)
+        announce_bonus_later(uid, _res)
+    elif st == "underpaid":
+        try:
+            bot.send_message(ADMIN_ID, f"⚠️ СБП: платёж <code>{pid}</code> от <code>{uid}</code> на {_fmt_money(amount)} ₽ оплачен не полностью. Разберитесь вручную.")
+        except Exception:
+            pass
+    return st
+
+
+def sbp_check_one(pid):
+    try:
+        r = requests.get(f"{BANKA_API}/payments/{pid}", headers=_sbp_headers(), timeout=15)
+        if r.status_code != 200:
+            return None
+        return sbp_apply(r.json())
+    except Exception as e:
+        logger.error(f"SBP check error: {e}")
+        return None
+
+
+def _sbp_poller():
+    while True:
+        try:
+            if BANKA_API_KEY:
+                with db_lock:
+                    cur.execute("SELECT payment_id FROM payments WHERE currency LIKE 'SBP%' AND status='pending' AND created>?",
+                                (int(time.time()) - 86400,))
+                    ids = [r[0] for r in cur.fetchall()]
+                for pid in ids:
+                    sbp_check_one(pid)
+                    time.sleep(0.6)
+        except Exception as e:
+            logger.error(f"SBP poller error: {e}")
+        time.sleep(15)
+
+
+def sbp_start_poller():
+    if BANKA_API_KEY:
+        threading.Thread(target=_sbp_poller, daemon=True, name="sbp-poller").start()
+
+
+def sbp_amount_keyboard(amount_prefix, custom_cb, back_cb):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    btns = [types.InlineKeyboardButton(f"🏦 {a} ₽", callback_data=f"{amount_prefix}:{a}") for a in SBP_AMOUNTS]
+    for i in range(0, len(btns), 2):
+        kb.row(*btns[i:i + 2])
+    kb.add(types.InlineKeyboardButton("🏦 Другая сумма", callback_data=custom_cb))
+    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data=back_cb))
+    return kb
+
+
+def _sbp_menu_text():
+    return (f"🏦 <b>Оплата по СБП</b>\n\nМинимум: {_fmt_money(MIN_DEPOSIT_SBP)} ₽\n"
+            "Деньги зачисляются автоматически сразу после оплаты.\n\nВыберите сумму:")
+
+
+def sbp_send_invoice(sender, chat_id, user_id, amount, mirror_id, check_prefix, back_cb):
+    """Создаёт платёж и присылает кнопки «Оплатить» / «Проверить». Возвращает текст ошибки или None."""
+    try:
+        pid, url, total = sbp_create(user_id, amount, mirror_id)
+    except SbpError as e:
+        return str(e)
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    if url:
+        kb.add(types.InlineKeyboardButton("🏦 Оплатить по СБП", url=url))
+    kb.add(types.InlineKeyboardButton("🔄 Проверить оплату", callback_data=f"{check_prefix}:{pid}"))
+    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data=back_cb))
+    extra = f"\n💳 К оплате: <b>{_fmt_money(total)} ₽</b> (с учётом комиссии сервиса)" if abs(total - float(amount)) > 0.001 else ""
+    sender.send_message(
+        chat_id,
+        f"🏦 <b>Счёт создан</b>\n\n💰 Зачислится на баланс: <b>{_fmt_money(amount)} ₽</b>{extra}\n\n"
+        "Оплатите по кнопке ниже — баланс пополнится автоматически. Счёт действует 1 час.",
+        reply_markup=kb)
+    return None
+
+
+def sbp_check_answer(sender, call, pid):
+    """Общая логика кнопки «Проверить оплату»."""
+    with db_lock:
+        cur.execute("SELECT user_id FROM payments WHERE payment_id=?", (pid,))
+        row = cur.fetchone()
+    if not row or row[0] != call.from_user.id:
+        sender.answer_callback_query(call.id, "❌ Платёж не найден", show_alert=True)
+        return
+    st = sbp_check_one(pid)
+    if st == "paid":
+        sender.answer_callback_query(call.id, "✅ Оплата подтверждена, баланс пополнен!", show_alert=True)
+    elif st in ("expired", "cancelled", "failed"):
+        sender.answer_callback_query(call.id, "❌ Счёт закрыт или истёк. Создайте новый.", show_alert=True)
+    elif st == "underpaid":
+        sender.answer_callback_query(call.id, "⚠️ Оплачено не полностью. Напишите в поддержку.", show_alert=True)
+    else:
+        sender.answer_callback_query(call.id, "⏳ Оплата ещё не подтверждена. Подождите минуту и проверьте снова.", show_alert=True)
+
+
+def sbp_parse_amount(text):
+    try:
+        return round(float(str(text).replace(",", ".").replace(" ", "")), 2)
+    except (TypeError, ValueError):
+        return None
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "sbp_menu")
+def sbp_menu(call):
+    if not BANKA_API_KEY:
+        bot.answer_callback_query(call.id, "❌ СБП не настроен.", show_alert=True)
+        return
+    bot.edit_message_text(_sbp_menu_text(), call.message.chat.id, call.message.message_id,
+                          reply_markup=sbp_amount_keyboard("sbp", "sbp_custom", "deposit"))
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("sbp:"))
+def sbp_pick(call):
+    bot.answer_callback_query(call.id)
+    err = sbp_send_invoice(bot, call.message.chat.id, call.from_user.id,
+                           float(call.data.split(":")[1]), None, "sbpk", "sbp_menu")
+    if err:
+        bot.send_message(call.message.chat.id, f"❌ {err}")
+
+
+def _main_sbp_custom_amount(message):
+    uid = message.from_user.id
+    amount = sbp_parse_amount(message.text)
+    if amount is None or amount < MIN_DEPOSIT_SBP:
+        bot.send_message(uid, f"❌ Введите сумму числом, не меньше {_fmt_money(MIN_DEPOSIT_SBP)} ₽.")
+        bot.register_next_step_handler_by_chat_id(uid, _main_sbp_custom_amount)
+        return
+    err = sbp_send_invoice(bot, uid, uid, amount, None, "sbpk", "sbp_menu")
+    if err:
+        bot.send_message(uid, f"❌ {err}")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "sbp_custom")
+def sbp_custom(call):
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.from_user.id,
+                     f"🏦 <b>Своя сумма</b>\n\nВведите сумму в рублях от <b>{_fmt_money(MIN_DEPOSIT_SBP)}</b>.")
+    bot.register_next_step_handler_by_chat_id(call.from_user.id, _main_sbp_custom_amount)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("sbpk:"))
+def sbp_check(call):
+    sbp_check_answer(bot, call, call.data.split(":", 1)[1])
+
 
 # =========================================================
 # ОТЗЫВ ПОСЛЕ ПОКУПКИ
@@ -4625,12 +4617,16 @@ def admin_promos(call):
     rows = list_promos()
     text = "🎟 <b>ПРОМОКОДЫ</b>\n\n"
     if rows:
-        for code, discount, max_uses, uses, active in rows:
+        for code, discount, max_uses, uses, active, kind in rows:
             limit = "∞" if not max_uses else str(max_uses)
-            text += f"{'🟢' if active else '🔴'} <code>{code}</code> — <b>{discount:g}%</b> | {uses}/{limit}\n"
+            tag = "🎁 бонус" if kind == "bonus" else "скидка"
+            text += f"{'🟢' if active else '🔴'} <code>{code}</code> — <b>{discount:g}%</b> {tag} | {uses}/{limit}\n"
     else:
         text += "Промокодов пока нет.\n"
-    text += "\nСоздание: <code>/addpromo CODE СКИДКА [ЛИМИТ]</code>\nУдаление: <code>/delpromo CODE</code>"
+    text += ("\nСкидка на покупку: <code>/addpromo CODE СКИДКА [ЛИМИТ]</code>"
+             "\nБонус к пополнению: <code>/addbonus CODE ПРОЦЕНТ [ЛИМИТ]</code>"
+             "\nУдаление: <code>/delpromo CODE</code>"
+             "\nБонусы за сумму: <code>/bonustiers</code>")
     kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(types.InlineKeyboardButton("◀️ Админ-панель", callback_data="admin_panel"))
     _admin_edit(call, text, kb)
@@ -5254,7 +5250,7 @@ def build_global_stats(period="all"):
     return (
         f"📊 <b>ОБЩАЯ СТАТИСТИКА · {title}</b>\n\n"
         f"👤 Пользователей: <b>{users}</b>\n"
-        f"🧾 Продаж: <b>{cnt}</b> (🎰 кейсов: {box_cnt})\n"
+        f"🧾 Продаж: <b>{cnt}</b>\n"
         f"💰 Оборот: <b>{revenue:.2f} ₽</b> · чек {avg:.2f} ₽\n"
         f"🤖 Основной бот: <b>{main_cnt}</b> шт · {main_rev:.2f} ₽\n"
         f"🪞 Все зеркала: <b>{cnt - main_cnt}</b> шт · {revenue - main_rev:.2f} ₽ "
@@ -5562,40 +5558,7 @@ def admin_catalog_edit_finish(call):
         bot.send_message(call.message.chat.id, f"❌ Не удалось сохранить каталог: {str(exc)[:300]}")
 
 
-@bot.callback_query_handler(func=lambda call: call.data == "admin_send")
-def admin_send(call):
-    if call.from_user.id != ADMIN_ID:
-        bot.answer_callback_query(call.id, "⛔ Доступ запрещён!", show_alert=True)
-        return
-    admin_state[call.from_user.id] = {"step": "send_message"}
-    kb = admin_back_keyboard()
-    bot.send_message(
-        call.message.chat.id,
-        "📨 <b>РАССЫЛКА</b>\n\n"
-        "Отправьте текст сообщения.\n"
-        "Для отмены напишите <code>ОТМЕНА</code>.",
-        reply_markup=kb
-    )
-    bot.answer_callback_query(call.id)
 
-@bot.message_handler(func=lambda m: m.from_user.id == ADMIN_ID and m.from_user.id in admin_state and admin_state[m.from_user.id]["step"] == "send_message")
-def admin_send_message(message):
-    if message.text.upper() == "ОТМЕНА":
-        del admin_state[message.from_user.id]
-        bot.send_message(message.chat.id, "❌ Рассылка отменена.", reply_markup=admin_menu())
-        return
-    users = get_all_users()
-    success = fail = 0
-    bot.send_message(message.chat.id, f"📨 Рассылка... Всего: <b>{len(users)}</b>")
-    for uid in users:
-        try:
-            bot.send_message(uid, message.text)
-            success += 1
-            time.sleep(0.05)
-        except:
-            fail += 1
-    del admin_state[message.from_user.id]
-    bot.send_message(message.chat.id, f"✅ Рассылка завершена!\n✅ Доставлено: <b>{success}</b>\n❌ Не доставлено: <b>{fail}</b>", reply_markup=admin_menu())
 
 # =========================================================
 # АДМИН: ВСЕ ЗАКАЗЫ
@@ -5628,6 +5591,569 @@ def admin_orders(call):
     kb = admin_back_keyboard()
     _admin_edit(call, text, kb)
     bot.answer_callback_query(call.id)
+
+# =========================================================
+# 🚀 РОСТ: бонусы за пополнение, уведомления владельцам зеркал, рассылка по сегментам
+# =========================================================
+
+_ensure_column("promo_codes", "kind", "TEXT DEFAULT 'discount'")
+cur.execute("""CREATE TABLE IF NOT EXISTS promo_activations (
+    user_id INTEGER NOT NULL, code TEXT NOT NULL, percent REAL NOT NULL,
+    created INTEGER NOT NULL, used INTEGER DEFAULT 0, PRIMARY KEY (user_id, code))""")
+cur.execute("""CREATE TABLE IF NOT EXISTS mirror_users (
+    mirror_id INTEGER NOT NULL, user_id INTEGER NOT NULL, first_seen INTEGER NOT NULL,
+    PRIMARY KEY (mirror_id, user_id))""")
+conn.commit()
+
+
+def _gs(key, default=""):
+    with db_lock:
+        cur.execute("SELECT value FROM settings WHERE key=?", (key,))
+        r = cur.fetchone()
+    return r[0] if r else default
+
+
+def _ss(key, value):
+    with db_lock:
+        cur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, str(value)))
+        conn.commit()
+
+
+def deliver_to_user(user_id, text, reply_markup=None):
+    """Пишет пользователю через основного бота, а если он его не запускал — через зеркало, где он бывал."""
+    try:
+        bot.send_message(user_id, text, reply_markup=reply_markup)
+        return True
+    except Exception:
+        pass
+    try:
+        with db_lock:
+            cur.execute("SELECT mirror_id FROM mirror_users WHERE user_id=?", (user_id,))
+            mids = [r[0] for r in cur.fetchall()]
+        for mid in mids:
+            inst = mirror_instances.get(mid)
+            if inst:
+                try:
+                    inst.send_message(user_id, text)
+                    return True
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return False
+
+
+# ---------- 1. Бонусы за пополнение + бонус-промокоды ----------
+
+def bonus_tiers():
+    if _gs("deposit_bonus_on", "1") != "1":
+        return []
+    out = []
+    for part in _gs("deposit_bonus_tiers", "1000:5,3000:7,5000:10").split(","):
+        try:
+            a, p = part.split(":")
+            out.append((float(a), float(p)))
+        except ValueError:
+            pass
+    return sorted(out)
+
+
+def tier_percent(amount):
+    best = 0.0
+    for a, p in bonus_tiers():
+        if amount >= a:
+            best = p
+    return best
+
+
+def credit_deposit(user_id, amount):
+    """Зачисляет пополнение + бонус. Возвращает (бонус_₽, процент_за_сумму, процент_по_промокоду)."""
+    amount = float(amount)
+    pct = tier_percent(amount)
+    promo_pct = 0.0
+    with db_lock:
+        cur.execute("SELECT code, percent FROM promo_activations WHERE user_id=? AND used=0 "
+                    "ORDER BY percent DESC LIMIT 1", (user_id,))
+        r = cur.fetchone()
+        if r:
+            cur.execute("UPDATE promo_activations SET used=1 WHERE user_id=? AND code=? AND used=0", (user_id, r[0]))
+            if cur.rowcount == 1:
+                promo_pct = float(r[1])
+            conn.commit()
+    bonus = round(amount * (pct + promo_pct) / 100.0, 2)
+    change_balance(user_id, amount + bonus)
+    return bonus, pct, promo_pct
+
+
+def announce_bonus_later(user_id, res):
+    if res and res[0] > 0:
+        threading.Timer(1.5, announce_bonus, (user_id, res)).start()
+
+
+def announce_bonus(user_id, res):
+    bonus, pct, promo_pct = res
+    if bonus <= 0:
+        return
+    parts = []
+    if pct:
+        parts.append(f"за сумму +{pct:g}%")
+    if promo_pct:
+        parts.append(f"промокод +{promo_pct:g}%")
+    deliver_to_user(user_id, f"🎁 <b>Бонус за пополнение: +{_fmt_money(bonus)} ₽</b> ({', '.join(parts)})\n"
+                             f"💳 Баланс: <b>{get_balance(user_id):.2f} ₽</b>")
+
+
+def bonus_info_text(user_id):
+    lines = []
+    tiers = bonus_tiers()
+    if tiers:
+        lines.append("🎁 Бонус за пополнение: " + ", ".join(f"от {a:g} ₽ → +{p:g}%" for a, p in tiers))
+    with db_lock:
+        cur.execute("SELECT MAX(percent) FROM promo_activations WHERE user_id=? AND used=0", (user_id,))
+        r = cur.fetchone()
+    if r and r[0]:
+        lines.append(f"🎟 Активен бонус-промокод: <b>+{r[0]:g}%</b> к следующему пополнению")
+    return ("\n" + "\n".join(lines) + "\n") if lines else ""
+
+
+def activate_bonus_code(user_id, code):
+    code = (code or "").strip().upper()
+    with db_lock:
+        cur.execute("SELECT discount, max_uses, uses, active FROM promo_codes WHERE code=? AND kind='bonus'", (code,))
+        row = cur.fetchone()
+        if not row or not row[3] or (row[1] > 0 and row[2] >= row[1]):
+            return False, "❌ Промокод не найден или закончился."
+        cur.execute("SELECT 1 FROM promo_activations WHERE user_id=? AND code=?", (user_id, code))
+        if cur.fetchone():
+            return False, "❌ Вы уже использовали этот промокод."
+        cur.execute("INSERT INTO promo_activations (user_id, code, percent, created) VALUES (?, ?, ?, ?)",
+                    (user_id, code, row[0], int(time.time())))
+        cur.execute("UPDATE promo_codes SET uses=uses+1 WHERE code=?", (code,))
+        conn.commit()
+    return True, f"✅ Промокод принят! <b>+{row[0]:g}%</b> к вашему следующему пополнению."
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "bonus_code")
+def bonus_code_start(call):
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.from_user.id, "🎟 <b>Бонус-промокод</b>\n\nОтправьте промокод одним сообщением.")
+    bot.register_next_step_handler_by_chat_id(call.from_user.id, _main_bonus_code_input)
+
+
+def _main_bonus_code_input(message):
+    ok, text = activate_bonus_code(message.from_user.id, message.text or "")
+    bot.send_message(message.chat.id, text, reply_markup=deposit_menu() if ok else None)
+
+
+@bot.message_handler(commands=["addbonus"])
+def addbonus_command(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = message.text.split()
+    try:
+        if len(parts) not in (3, 4):
+            raise ValueError
+        code = parts[1].strip().upper()
+        percent = float(parts[2].replace(",", "."))
+        max_uses = int(parts[3]) if len(parts) == 4 else 0
+        if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code) or not (0 < percent <= 100) or max_uses < 0:
+            raise ValueError
+        with db_lock:
+            cur.execute("INSERT INTO promo_codes (code, discount, max_uses, uses, active, created, kind) "
+                        "VALUES (?, ?, ?, 0, 1, ?, 'bonus')", (code, percent, max_uses, int(time.time())))
+            conn.commit()
+        bot.send_message(message.chat.id, f"✅ Бонус-промокод <code>{code}</code> создан: <b>+{percent:g}%</b> "
+                                          f"к пополнению, лимит {max_uses or '∞'}.")
+    except sqlite3.IntegrityError:
+        bot.send_message(message.chat.id, "❌ Такой промокод уже существует.")
+    except Exception:
+        bot.send_message(message.chat.id, "❌ Формат: <code>/addbonus CODE ПРОЦЕНТ [ЛИМИТ]</code>\n"
+                                          "Пример: <code>/addbonus START10 10 100</code>")
+
+
+@bot.message_handler(commands=["bonustiers"])
+def bonustiers_command(message):
+    """/bonustiers 1000:5,3000:7  |  /bonustiers off  |  /bonustiers on"""
+    if message.from_user.id != ADMIN_ID:
+        return
+    arg = (message.text.split(maxsplit=1) + [""])[1].strip().lower()
+    if arg in ("off", "on"):
+        _ss("deposit_bonus_on", "1" if arg == "on" else "0")
+    elif arg:
+        try:
+            for part in arg.split(","):
+                a, p = part.split(":")
+                float(a), float(p)
+            _ss("deposit_bonus_tiers", arg.replace(" ", ""))
+            _ss("deposit_bonus_on", "1")
+        except ValueError:
+            bot.send_message(message.chat.id, "❌ Формат: <code>/bonustiers 1000:5,3000:7,5000:10</code>")
+            return
+    tiers = bonus_tiers()
+    bot.send_message(message.chat.id, "🎁 <b>Бонусы за пополнение</b>: " + (
+        ", ".join(f"от {a:g} ₽ → +{p:g}%" for a, p in tiers) if tiers else "выключены") +
+        "\n\n<code>/bonustiers 1000:5,3000:7</code> — задать\n<code>/bonustiers off</code> / <code>on</code>")
+
+
+# ---------- 3. Уведомления владельцам зеркал ----------
+
+def notify_owner(owner_id, text):
+    try:
+        if owner_id and _gs(f"mnotify_{owner_id}", "1") == "1":
+            bot.send_message(owner_id, text)
+    except Exception:
+        pass
+
+
+def register_mirror_user(mirror_id, from_user):
+    try:
+        with db_lock:
+            cur.execute("INSERT OR IGNORE INTO mirror_users (mirror_id, user_id, first_seen) VALUES (?, ?, ?)",
+                        (mirror_id, from_user.id, int(time.time())))
+            new = cur.rowcount == 1
+            conn.commit()
+            cur.execute("SELECT COUNT(*) FROM mirror_users WHERE mirror_id=?", (mirror_id,))
+            total = cur.fetchone()[0]
+        if not new:
+            return
+        m = get_mirror(mirror_id)
+        owner = int(m[6]) if m else 0
+        if owner and owner != from_user.id:
+            who = f"@{from_user.username}" if getattr(from_user, "username", None) else (from_user.first_name or str(from_user.id))
+            notify_owner(owner, f"👤 <b>Новый пользователь в зеркале «{m[1]}»</b>\n\n{who}\nВсего в зеркале: <b>{total}</b>\n\n"
+                                f"<i>Отключить уведомления: /notify off</i>")
+    except Exception as e:
+        logger.error(f"register_mirror_user: {e}")
+
+
+@bot.message_handler(commands=["notify"])
+def notify_command(message):
+    arg = (message.text.split(maxsplit=1) + [""])[1].strip().lower()
+    if arg in ("on", "off"):
+        _ss(f"mnotify_{message.from_user.id}", "1" if arg == "on" else "0")
+    state = _gs(f"mnotify_{message.from_user.id}", "1") == "1"
+    bot.send_message(message.chat.id, f"🔔 Уведомления о продажах и новых пользователях зеркал: <b>{'включены' if state else 'выключены'}</b>\n\n"
+                                      "<code>/notify on</code> — включить\n<code>/notify off</code> — выключить")
+
+
+# ---------- 4. Рассылка по сегментам ----------
+
+SEGMENTS = {
+    "all": "👥 Все",
+    "buyers": "🛒 Покупали",
+    "nonbuyers": "🆕 Не покупали",
+    "active": "🔥 Активные (покупка за 30 дн.)",
+    "sleeping": "💤 Уснувшие (покупали, но 30+ дн. назад)",
+}
+_BUYERS = "SELECT DISTINCT user_id FROM orders WHERE status IN ('completed','pending')"
+
+
+def segment_users(seg):
+    now30 = int(time.time()) - 30 * 86400
+    q = {
+        "all": "SELECT user_id FROM users",
+        "buyers": f"SELECT user_id FROM users WHERE user_id IN ({_BUYERS})",
+        "nonbuyers": f"SELECT user_id FROM users WHERE user_id NOT IN ({_BUYERS})",
+        "active": "SELECT user_id FROM users WHERE user_id IN (SELECT user_id FROM orders WHERE status IN ('completed','pending') AND created>=?)",
+        "sleeping": "SELECT user_id FROM users WHERE user_id IN (SELECT user_id FROM orders WHERE status IN ('completed','pending') GROUP BY user_id HAVING MAX(created)<?)",
+    }.get(seg, "SELECT user_id FROM users")
+    with db_lock:
+        cur.execute(q, (now30,) if "?" in q else ())
+        return [r[0] for r in cur.fetchall()]
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_send")
+def admin_send(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "⛔ Доступ запрещён!", show_alert=True)
+        return
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for seg, label in SEGMENTS.items():
+        kb.add(types.InlineKeyboardButton(f"{label} · {len(segment_users(seg))}", callback_data=f"admin_send_seg:{seg}"))
+    kb.add(types.InlineKeyboardButton("◀️ Админ-панель", callback_data="admin_panel"))
+    _admin_edit(call, "📨 <b>РАССЫЛКА</b>\n\nКому отправляем?", kb)
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("admin_send_seg:"))
+def admin_send_segment(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    seg = call.data.split(":", 1)[1]
+    if seg not in SEGMENTS:
+        return
+    admin_state[call.from_user.id] = {"step": "send_message", "seg": seg}
+    bot.send_message(call.message.chat.id,
+                     f"📨 Сегмент: <b>{SEGMENTS[seg]}</b> · {len(segment_users(seg))} чел.\n\n"
+                     "Отправьте текст рассылки (можно с форматированием Telegram).\n"
+                     "Для отмены напишите <code>ОТМЕНА</code>.", reply_markup=admin_back_keyboard())
+    bot.answer_callback_query(call.id)
+
+
+@bot.message_handler(func=lambda m: m.from_user.id == ADMIN_ID and m.from_user.id in admin_state
+                     and admin_state[m.from_user.id].get("step") == "send_message")
+def admin_send_message(message):
+    st = admin_state[message.from_user.id]
+    if (message.text or "").upper() == "ОТМЕНА":
+        del admin_state[message.from_user.id]
+        bot.send_message(message.chat.id, "❌ Рассылка отменена.", reply_markup=admin_menu())
+        return
+    st.update(step="send_confirm", text=message.html_text or message.text or "")
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.row(types.InlineKeyboardButton("✅ Отправить", callback_data="admin_send_go"),
+           types.InlineKeyboardButton("❌ Отмена", callback_data="admin_send_cancel"))
+    try:
+        bot.send_message(message.chat.id, st["text"])
+    except Exception:
+        bot.send_message(message.chat.id, "⚠️ В тексте битая HTML-разметка. Отправьте текст ещё раз.")
+        st["step"] = "send_message"
+        return
+    bot.send_message(message.chat.id,
+                     f"👆 Так увидят получатели.\n\nСегмент: <b>{SEGMENTS[st['seg']]}</b> · {len(segment_users(st['seg']))} чел.\nОтправляем?",
+                     reply_markup=kb)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_send_cancel")
+def admin_send_cancel(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    admin_state.pop(call.from_user.id, None)
+    bot.answer_callback_query(call.id, "Отменено")
+    bot.send_message(call.message.chat.id, "❌ Рассылка отменена.", reply_markup=admin_menu())
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_send_go")
+def admin_send_go(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    st = admin_state.pop(call.from_user.id, None)
+    if not st or st.get("step") != "send_confirm":
+        bot.answer_callback_query(call.id, "Рассылка уже запущена или отменена", show_alert=True)
+        return
+    bot.answer_callback_query(call.id, "Запускаю…")
+    chat_id, text, seg = call.message.chat.id, st["text"], st["seg"]
+
+    def run():
+        users = segment_users(seg)
+        ok = fail = 0
+        bot.send_message(chat_id, f"📨 Рассылка идёт… Получателей: <b>{len(users)}</b>")
+        for uid in users:
+            if deliver_to_user(uid, text):
+                ok += 1
+            else:
+                fail += 1
+            time.sleep(0.05)
+        bot.send_message(chat_id, f"✅ <b>Рассылка завершена</b>\n\nСегмент: {SEGMENTS[seg]}\n"
+                                  f"📬 Доставлено: <b>{ok}</b>\n🚫 Не доставлено: <b>{fail}</b> (заблокировали бота)",
+                         reply_markup=admin_menu())
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+# ---------- 2. Реферальная система ----------
+
+_ensure_column("users", "referrer_id", "INTEGER DEFAULT 0")
+_ensure_column("users", "ref_earned", "REAL DEFAULT 0")
+conn.commit()
+try:
+    REF_PERCENT = float(os.getenv("REF_PERCENT", "3") or 3)   # % от каждой покупки реферала (0 = выключено)
+except ValueError:
+    REF_PERCENT = 3.0
+_bot_usernames = {}
+
+
+def ref_percent():
+    """Текущий процент: из админки (settings), иначе из переменной REF_PERCENT."""
+    try:
+        return max(0.0, min(100.0, float(_gs("ref_percent", str(REF_PERCENT)))))
+    except ValueError:
+        return REF_PERCENT
+
+
+def _ref_admin_view():
+    pct = ref_percent()
+    kb = types.InlineKeyboardMarkup(row_width=4)
+    kb.row(*[types.InlineKeyboardButton(("✅ " if abs(pct - v) < 1e-9 else "") + f"{v:g}%", callback_data=f"admin_ref_set:{v:g}")
+             for v in (0, 1, 2, 3)])
+    kb.row(*[types.InlineKeyboardButton(("✅ " if abs(pct - v) < 1e-9 else "") + f"{v:g}%", callback_data=f"admin_ref_set:{v:g}")
+             for v in (5, 7, 10, 15)])
+    kb.add(types.InlineKeyboardButton("◀️ Админ-панель", callback_data="admin_panel"))
+    with db_lock:
+        cur.execute("SELECT COUNT(*) FROM users WHERE COALESCE(referrer_id,0)>0")
+        invited = cur.fetchone()[0]
+        cur.execute("SELECT COALESCE(SUM(ref_earned),0) FROM users")
+        paid_out = cur.fetchone()[0]
+    text = (f"👥 <b>РЕФЕРАЛЬНАЯ ПРОГРАММА</b>\n\nТекущий процент с покупок: <b>{pct:g}%</b>"
+            f"{' (выключена)' if pct == 0 else ''}\n\n👤 Приглашено всего: <b>{invited}</b>\n"
+            f"💸 Выплачено рефералам: <b>{paid_out:.2f} ₽</b>\n\n"
+            "Выберите новый процент или отправьте <code>/refpercent 4.5</code>")
+    return text, kb
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_ref")
+def admin_ref(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "⛔ Доступ запрещён!", show_alert=True)
+        return
+    text, kb = _ref_admin_view()
+    _admin_edit(call, text, kb)
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("admin_ref_set:"))
+def admin_ref_set(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    try:
+        _ss("ref_percent", float(call.data.split(":", 1)[1]))
+    except ValueError:
+        return
+    text, kb = _ref_admin_view()
+    _admin_edit(call, text, kb)
+    bot.answer_callback_query(call.id, "✅ Сохранено")
+
+
+@bot.message_handler(commands=["refpercent"])
+def refpercent_command(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = message.text.split()
+    try:
+        v = float(parts[1].replace(",", "."))
+        if not 0 <= v <= 100:
+            raise ValueError
+    except (IndexError, ValueError):
+        bot.send_message(message.chat.id, "❌ Формат: <code>/refpercent 3</code> (от 0 до 100, 0 — выключить)")
+        return
+    _ss("ref_percent", v)
+    text, kb = _ref_admin_view()
+    bot.send_message(message.chat.id, text, reply_markup=kb)
+
+
+def user_known(user_id):
+    with db_lock:
+        cur.execute("SELECT 1 FROM users WHERE user_id=?", (user_id,))
+        return cur.fetchone() is not None
+
+
+def set_referrer(user_id, ref_id):
+    try:
+        ref_id = int(ref_id)
+    except (TypeError, ValueError):
+        return
+    if ref_id == user_id:
+        return
+    with db_lock:
+        cur.execute("SELECT 1 FROM users WHERE user_id=?", (ref_id,))
+        if not cur.fetchone():
+            return
+        cur.execute("UPDATE users SET referrer_id=? WHERE user_id=? AND COALESCE(referrer_id,0)=0", (ref_id, user_id))
+        ok = cur.rowcount == 1
+        conn.commit()
+    if ok:
+        deliver_to_user(ref_id, "👥 <b>По вашей ссылке пришёл новый пользователь!</b>\nПроцент с его покупок будет падать вам на баланс.")
+
+
+def ref_reward(user_id, price):
+    """Начисляет рефереру REF_PERCENT% от покупки приглашённого."""
+    try:
+        if ref_percent() <= 0:
+            return
+        with db_lock:
+            cur.execute("SELECT COALESCE(referrer_id,0) FROM users WHERE user_id=?", (user_id,))
+            r = cur.fetchone()
+        ref = r[0] if r else 0
+        reward = round(float(price) * ref_percent() / 100.0, 2)
+        if not ref or reward <= 0:
+            return
+        change_balance(ref, reward)
+        with db_lock:
+            cur.execute("UPDATE users SET ref_earned = COALESCE(ref_earned,0) + ? WHERE user_id=?", (reward, ref))
+            conn.commit()
+        deliver_to_user(ref, f"💸 <b>Ваш реферал совершил покупку</b>\nВам начислено <b>+{_fmt_money(reward)} ₽</b>\n"
+                             f"💳 Баланс: <b>{get_balance(ref):.2f} ₽</b>")
+    except Exception as e:
+        logger.error(f"ref_reward: {e}")
+
+
+def ref_screen_text(user_id, username):
+    with db_lock:
+        cur.execute("SELECT COUNT(*) FROM users WHERE referrer_id=?", (user_id,))
+        invited = cur.fetchone()[0]
+        cur.execute("SELECT COALESCE(ref_earned,0) FROM users WHERE user_id=?", (user_id,))
+        r = cur.fetchone()
+    earned = r[0] if r else 0
+    return (f"👥 <b>Реферальная программа</b>\n\nПриглашайте друзей и получайте <b>{ref_percent():g}%</b> "
+            f"с каждой их покупки на свой баланс.\n\n🔗 Ваша ссылка:\n<code>https://t.me/{username}?start=ref_{user_id}</code>\n\n"
+            f"👤 Приглашено: <b>{invited}</b>\n💰 Заработано: <b>{earned:.2f} ₽</b>")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "referrals")
+def referrals_screen(call):
+    if "main" not in _bot_usernames:
+        _bot_usernames["main"] = bot.get_me().username
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
+    try:
+        bot.edit_message_text(ref_screen_text(call.from_user.id, _bot_usernames["main"]),
+                              call.message.chat.id, call.message.message_id, reply_markup=kb)
+    except Exception:
+        bot.send_message(call.message.chat.id, ref_screen_text(call.from_user.id, _bot_usernames["main"]), reply_markup=kb)
+    bot.answer_callback_query(call.id)
+
+
+# ---------- 6. Статистика для мини-аппа (только админ) ----------
+
+def stats_for_miniapp(days):
+    import datetime as _dt
+    days = days if days in (7, 30, 90) else 30
+    since = int(time.time()) - days * 86400
+    paid = "status IN ('completed','pending')"
+    with db_lock:
+        cur.execute(
+            f"""SELECT strftime('%Y-%m-%d', created, 'unixepoch', 'localtime') d, COUNT(*), COALESCE(SUM(price),0),
+                       COALESCE(SUM(CASE WHEN COALESCE(mirror_id,0)>0 AND source_price>0 THEN price-source_price ELSE 0 END),0),
+                       COALESCE(SUM(CASE WHEN COALESCE(mirror_id,0)>0 THEN 1 ELSE 0 END),0)
+                FROM orders WHERE {paid} AND created>=? GROUP BY d""", (since,))
+        by_day = {r[0]: r[1:] for r in cur.fetchall()}
+        cur.execute("SELECT COUNT(*) FROM users")
+        users = cur.fetchone()[0]
+        cur.execute("SELECT COUNT(*) FROM mirror_users WHERE first_seen>=?", (since,))
+        new_mirror_users = cur.fetchone()[0]
+        cur.execute("SELECT COUNT(*), COALESCE(SUM(active),0) FROM mirrors")
+        mirrors_total, mirrors_active = cur.fetchone()
+        cur.execute(f"""SELECT country_key, COUNT(*) c, COALESCE(SUM(price),0) s FROM orders
+                        WHERE {paid} AND country_key!='' AND created>=? GROUP BY country_key ORDER BY c DESC, s DESC LIMIT 6""", (since,))
+        top = cur.fetchall()
+        cur.execute(f"""SELECT COALESCE(m.name,'#'||o.mirror_id), COUNT(*), COALESCE(SUM(o.price),0),
+                               COALESCE(SUM(CASE WHEN o.source_price>0 THEN o.price-o.source_price ELSE 0 END),0)
+                        FROM orders o LEFT JOIN mirrors m ON m.id=o.mirror_id
+                        WHERE o.{paid} AND o.created>=? AND COALESCE(o.mirror_id,0)>0
+                        GROUP BY o.mirror_id ORDER BY 3 DESC LIMIT 5""", (since,))
+        top_mirrors = cur.fetchall()
+    series = []
+    today = _dt.date.today()
+    for i in range(days - 1, -1, -1):
+        d = (today - _dt.timedelta(days=i)).isoformat()
+        c, rev, mk, mc = by_day.get(d, (0, 0, 0, 0))
+        series.append({"d": d, "orders": c, "revenue": round(rev, 2), "markup": round(mk, 2), "mirror_orders": mc})
+    orders_n = sum(x["orders"] for x in series)
+    revenue = sum(x["revenue"] for x in series)
+    countries = []
+    for ck, c, s in top:
+        info = get_country_info(ck)
+        countries.append({"flag": info[0] if info else "🌍", "name": info[1] if info else ck, "orders": c, "sum": round(s, 2)})
+    return {
+        "days": days, "series": series,
+        "totals": {"orders": orders_n, "revenue": round(revenue, 2),
+                   "avg": round(revenue / orders_n, 2) if orders_n else 0,
+                   "markup": round(sum(x["markup"] for x in series), 2),
+                   "users": users, "new_mirror_users": new_mirror_users,
+                   "mirrors": mirrors_total, "mirrors_active": int(mirrors_active)},
+        "countries": countries,
+        "mirrors": [{"name": n, "orders": c, "sum": round(s, 2), "markup": round(m, 2)} for n, c, s, m in top_mirrors],
+    }
+
 
 # =========================================================
 # ЗАПУСК
@@ -5762,6 +6288,7 @@ class LiveBackend:
         return {
             "user": {"id": uid, "name": user.get("first_name", ""), "username": user.get("username", ""),
                      "photo": user.get("photo_url", "")},
+            "is_admin": uid == c.get("ADMIN_ID"),
             "mirrors": mirrors, "balance": round(c["get_partner_balance"](uid), 2),
             "min_withdraw": c.get("MIN_WITHDRAW", 350), "limit": MAX_MIRRORS,
             "withdrawals": wd, "sample": sample, "catalog_size": len(cat),
@@ -5828,6 +6355,15 @@ class LiveBackend:
         self._uname.pop(m[0], None)
         return {}
 
+    def stats(self, user, days):
+        if user["id"] != self.c.get("ADMIN_ID"):
+            raise ApiError("Нет доступа")
+        try:
+            days = int(days)
+        except Exception:
+            days = 30
+        return self.c["stats_for_miniapp"](days)
+
     def withdraw(self, user):
         uid, c = user["id"], self.c
         bal = c["get_partner_balance"](uid)
@@ -5875,7 +6411,7 @@ class DemoBackend:
                     {"flag": "🇺🇸", "name": "США", "price": 40.0}, {"flag": "🇮🇳", "name": "Индия", "price": 40.0},
                     {"flag": "🇮🇩", "name": "Индонезия", "price": 45.0}, {"flag": "🇱🇰", "name": "Шри-Ланка", "price": 50.0},
                 ],
-                "catalog_size": 125, "support": "@eutgu",
+                "catalog_size": 125, "support": "@eutgu", "is_admin": True,
             }
 
     def check_token(self, user, token):
@@ -5917,6 +6453,28 @@ class DemoBackend:
         with self.lock:
             self.mirrors.remove(self._find(mid))
         return {}
+
+    def stats(self, user, days):
+        import random, datetime as dt
+        days = days if days in (7, 30, 90) else 30
+        rnd = random.Random(days)
+        today, series = dt.date.today(), []
+        for i in range(days - 1, -1, -1):
+            o = max(0, int(rnd.gauss(6 + (days - i) / days * 6, 3)))
+            rev = round(o * rnd.uniform(48, 95), 2)
+            mk = round(rev * rnd.uniform(.05, .22), 2)
+            series.append({"d": (today - dt.timedelta(days=i)).isoformat(), "orders": o, "revenue": rev, "markup": mk,
+                           "mirror_orders": int(o * .4)})
+        tot = sum(x["revenue"] for x in series)
+        n = sum(x["orders"] for x in series)
+        return {"days": days, "series": series,
+                "totals": {"orders": n, "revenue": round(tot, 2), "avg": round(tot / max(1, n), 2),
+                           "markup": round(sum(x["markup"] for x in series), 2), "users": 1284,
+                           "new_mirror_users": 143, "mirrors": 9, "mirrors_active": 7},
+                "countries": [{"flag": f, "name": nm, "orders": c, "sum": c * 60.0} for f, nm, c in
+                              [("🇺🇸", "США", 88), ("🇮🇳", "Индия", 61), ("🇮🇩", "Индонезия", 47), ("🇧🇩", "Бангладеш", 33), ("🇨🇴", "Колумбия", 21)]],
+                "mirrors": [{"name": nm, "orders": c, "sum": c * 70.0, "markup": c * 11.0} for nm, c in
+                            [("Номера Premium", 64), ("Fast Numbers", 41), ("VIP Store", 22)]]}
 
     def withdraw(self, user):
         with self.lock:
@@ -5976,6 +6534,7 @@ ROUTES = {
     "set_markup": lambda b, u, d: b.set_markup(u, d.get("id"), d.get("markup")),
     "delete": lambda b, u, d: b.delete(u, d.get("id")),
     "withdraw": lambda b, u, d: b.withdraw(u),
+    "admin_stats": lambda b, u, d: b.stats(u, d.get("days", 30)),
 }
 
 
@@ -6006,8 +6565,31 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"ok": False, "error": "not found"})
 
+    def _banka_webhook(self):
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(min(n, 65536))
+        except Exception:
+            return self._send(400, {"ok": False})
+        secret = globals().get("BANKA_WEBHOOK_SECRET", "")
+        if not secret:
+            return self._send(503, {"ok": False})
+        sig = self.headers.get("X-Webhook-Signature", "")
+        mine = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(mine, sig.strip().lower()):
+            return self._send(400, {"ok": False})
+        try:
+            ev = json.loads(raw or b"{}")
+            pay = ev.get("payment") or {}
+            threading.Thread(target=sbp_apply, args=(pay,), daemon=True).start()
+        except Exception as e:
+            print("[banka webhook]", repr(e))
+        self._send(200, {"ok": True})
+
     def do_POST(self):
         path = self.path.split("?")[0]
+        if path == "/banka/webhook":
+            return self._banka_webhook()
         if not path.startswith("/api/") or path[5:] not in ROUTES:
             return self._send(404, {"ok": False, "error": "not found"})
         try:
@@ -6239,9 +6821,9 @@ svg.i{width:1.15em;height:1.15em;fill:none;stroke:currentColor;stroke-width:1.9;
 .faq.open .a{grid-template-rows:1fr}.faq.open .q svg{transform:rotate(180deg)}
 
 /* ── tabbar ── */
-.tabbar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--sab) + 14px);width:min(360px,calc(100% - 32px));display:grid;grid-template-columns:repeat(3,1fr);padding:6px;border-radius:26px;z-index:20;
+.tabbar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--sab) + 14px);width:min(400px,calc(100% - 32px));display:grid;grid-template-columns:repeat(var(--n,3),1fr);padding:6px;border-radius:26px;z-index:20;
   background:rgba(18,15,36,.72);-webkit-backdrop-filter:blur(26px) saturate(1.6);backdrop-filter:blur(26px) saturate(1.6);border:1px solid var(--line);box-shadow:0 20px 50px -10px rgba(0,0,0,.7)}
-.tabbar .ind{position:absolute;top:6px;bottom:6px;left:6px;width:calc((100% - 12px)/3);border-radius:20px;background:linear-gradient(135deg,rgba(124,92,255,.55),rgba(255,78,205,.4));box-shadow:0 8px 22px -8px var(--v),inset 0 1px 0 rgba(255,255,255,.3);transform:translateX(calc(var(--i,0)*100%));transition:transform .5s var(--spring)}
+.tabbar .ind{position:absolute;top:6px;bottom:6px;left:6px;width:calc((100% - 12px)/var(--n,3));border-radius:20px;background:linear-gradient(135deg,rgba(124,92,255,.55),rgba(255,78,205,.4));box-shadow:0 8px 22px -8px var(--v),inset 0 1px 0 rgba(255,255,255,.3);transform:translateX(calc(var(--i,0)*100%));transition:transform .5s var(--spring)}
 .tabbar button{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:10px 0 8px;font-size:11.5px;font-weight:700;color:var(--mut);transition:color .3s}
 .tabbar button svg{font-size:21px;transition:transform .4s var(--spring)}
 .tabbar button.on{color:#fff}.tabbar button.on svg{transform:translateY(-2px) scale(1.08)}
@@ -6314,6 +6896,26 @@ svg.i{width:1.15em;height:1.15em;fill:none;stroke:currentColor;stroke-width:1.9;
 .cfm{display:flex;justify-content:space-between;align-items:center;padding:16px;border-radius:18px;background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.07);margin-bottom:16px}
 .cfm b.v{font:800 24px var(--fd);letter-spacing:-.04em;color:var(--g)}
 
+.seg{display:flex;gap:6px;padding:5px;border-radius:16px;background:var(--glass);border:1px solid var(--line);margin-bottom:14px}
+.seg button{flex:1;padding:10px 0;border-radius:12px;font-weight:800;font-size:13px;color:var(--mut);transition:.3s var(--out)}
+.seg button.on{color:#fff;background:linear-gradient(135deg,rgba(124,92,255,.6),rgba(255,78,205,.45));box-shadow:0 6px 18px -8px var(--v)}
+.chart{padding:18px 14px 12px;margin-bottom:14px}
+.chart .ci{display:flex;justify-content:space-between;align-items:flex-end;margin:0 4px 12px}
+.chart .ci b{font:800 26px var(--fd);letter-spacing:-.04em}.chart .ci span{font-size:12.5px;color:var(--mut);text-align:right}
+.chart svg{width:100%;height:auto;display:block;overflow:visible}
+.chart .bar .sb1{fill:url(#sg1);transform-origin:bottom;transform-box:fill-box;animation:grow .8s var(--out) both;animation-delay:var(--d);opacity:.55;transition:opacity .2s}
+.chart .bar .sb2{fill:url(#sg2);transform-origin:bottom;transform-box:fill-box;animation:grow .8s var(--out) both;animation-delay:var(--d)}
+.chart .bar.sel .sb1{opacity:1}.chart .hit{fill:transparent;cursor:pointer}
+@keyframes grow{from{transform:scaleY(0)}}
+.chart .ax{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);margin:8px 4px 0}
+.chart .lg{display:flex;gap:14px;margin:12px 4px 0;font-size:12px;color:var(--mut)}.chart .lg i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px}
+.kpis{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:22px}
+.kpi{padding:14px}.kpi small{display:block;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);font-weight:800;margin-bottom:6px}
+.kpi b{font:800 20px var(--fd);letter-spacing:-.04em}
+.tc{padding:13px 16px}.tc+.tc{border-top:1px solid rgba(255,255,255,.06)}
+.tc .t1{display:flex;justify-content:space-between;gap:10px;font-weight:700;margin-bottom:8px}.tc .t1 span{font:700 13px var(--fd);letter-spacing:-.03em;color:var(--mut)}
+.tc .tb{height:6px;border-radius:9px;background:rgba(255,255,255,.07);overflow:hidden}.tc .tb i{display:block;height:100%;border-radius:9px;background:linear-gradient(90deg,var(--v),var(--p));transform-origin:left;animation:grow2 1s var(--out) both}
+@keyframes grow2{from{transform:scaleX(0)}}
 #toast{position:fixed;left:50%;top:calc(var(--sat) + 12px);z-index:99;transform:translate(-50%,-140%);transition:transform .55s var(--spring);display:flex;gap:10px;align-items:center;max-width:calc(100% - 32px);
   padding:13px 18px;border-radius:18px;background:rgba(24,20,46,.92);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border:1px solid var(--line);box-shadow:0 18px 44px -10px rgba(0,0,0,.8);font-weight:700;font-size:14px}
 #toast.show{transform:translate(-50%,0)}#toast.err{border-color:rgba(255,92,122,.5)}#toast.err svg{color:var(--r)}#toast.ok svg{color:var(--g)}
@@ -6356,6 +6958,7 @@ svg.i{width:1.15em;height:1.15em;fill:none;stroke:currentColor;stroke-width:1.9;
   <section class="tab on" id="t0"><div class="sk"></div><div class="sk" style="height:110px"></div><div class="sk"></div></section>
   <section class="tab" id="t1"></section>
   <section class="tab" id="t2"></section>
+  <section class="tab" id="t3"></section>
 </main>
 
 <nav class="tabbar" id="tabbar" style="--i:0">
@@ -6430,7 +7033,7 @@ const sbody=()=>$('#sheet-root .sbody');
 /* ── вкладки ── */
 function setTab(i){
   tab=i;$$('.tab').forEach((t,k)=>t.classList.toggle('on',k===i));
-  $$('#tabbar button').forEach((b,k)=>b.classList.toggle('on',k===i));$('#tabbar').style.setProperty('--i',i);hap('light');window.scrollTo({top:0,behavior:'smooth'});
+  $$('#tabbar button').forEach((b,k)=>b.classList.toggle('on',k===i));$('#tabbar').style.setProperty('--i',i);hap('light');window.scrollTo({top:0,behavior:'smooth'});if(i===3)renderStats();
 }
 $$('#tabbar button').forEach(b=>b.onclick=()=>setTab(+b.dataset.tab));
 
@@ -6513,7 +7116,51 @@ function renderGuide(){
     <div class="glass list">${faq.map(([q,a])=>`<button class="faq" data-act="faq"><div class="q">${esc(q)}${ico('down')}</div><div class="a"><div><p>${esc(a)}</p></div></div></button>`).join('')}</div>
     ${S.support?`<button class="btn ghost" style="margin-top:18px" data-act="support">${ico('info')}Поддержка ${esc(S.support)}</button>`:''}</div>`;
 }
-function renderAll(first){renderHome(first);renderPay();renderGuide()}
+/* ── статистика (только админ) ── */
+let stDays=30,stData=null,stSel=-1;
+const shortDate=d=>new Date(d+'T00:00').toLocaleDateString('ru-RU',{day:'numeric',month:'short'});
+function ensureAdminTab(){
+  if(!S.is_admin||$('#tabbar [data-tab="3"]'))return;
+  const b=document.createElement('button');b.dataset.tab=3;b.innerHTML=ico('chart')+'Статистика';b.onclick=()=>setTab(3);
+  $('#tabbar').appendChild(b);$('#tabbar').style.setProperty('--n',4);
+}
+async function renderStats(){
+  const el=$('#t3');if(!stData)el.innerHTML='<div class="sk" style="height:60px"></div><div class="sk" style="height:260px"></div><div class="sk"></div>';
+  try{stData=await api('admin_stats',{days:stDays});stSel=stData.series.length-1;drawStats()}
+  catch(e){el.innerHTML=`<div class="glass empty" style="margin-top:60px"><div class="big">🔒</div><h3>Нет данных</h3><p>${esc(e.message)}</p></div>`}
+}
+function selInfo(){const x=stData.series[stSel];return `<b>${rub(x.revenue)}</b><span>${shortDate(x.d)}<br>${x.orders} продаж · наценка ${rub(x.markup)}</span>`}
+function drawStats(){
+  const d=stData,t=d.totals,n=d.series.length,max=Math.max(1,...d.series.map(x=>x.revenue)),W=340,H=150,bw=W/n,pad=Math.min(3,bw*.22),r=Math.min(4,(bw-pad)/2);
+  const bars=d.series.map((x,i)=>{const h=x.revenue?Math.max(3,x.revenue/max*H):0,hm=Math.min(h,x.markup/max*H),X=(i*bw+pad/2).toFixed(2),w=(bw-pad).toFixed(2);
+    return `<g class="bar ${i===stSel?'sel':''}" data-i="${i}" style="--d:${Math.min(i*10,500)}ms"><rect class="hit" x="${(i*bw).toFixed(2)}" y="0" width="${bw.toFixed(2)}" height="${H}"/><rect class="sb1" x="${X}" y="${H-h}" width="${w}" height="${h}" rx="${r}"/>${hm>.5?`<rect class="sb2" x="${X}" y="${H-hm}" width="${w}" height="${hm}" rx="${r}"/>`:''}</g>`}).join('');
+  const topc=d.countries[0]?.orders||1;
+  $('#t3').innerHTML=`<div class="stag">
+    <div class="top"><div><h1>Статистика</h1><p>Видна только вам</p></div><div class="pill">ADMIN</div></div>
+    <div class="seg">${[7,30,90].map(v=>`<button data-act="stdays" data-v="${v}" class="${v===stDays?'on':''}">${v} дней</button>`).join('')}</div>
+    <div class="glass chart"><div class="ci" id="ci">${selInfo()}</div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><defs><linearGradient id="sg1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#a98bff"/><stop offset="1" stop-color="#ff4ecd"/></linearGradient><linearGradient id="sg2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d5ff8a"/><stop offset="1" stop-color="#6dff9e"/></linearGradient></defs>${bars}</svg>
+      <div class="ax"><span>${shortDate(d.series[0].d)}</span><span>${shortDate(d.series[n>>1].d)}</span><span>${shortDate(d.series[n-1].d)}</span></div>
+      <div class="lg"><span><i style="background:#c06bff"></i>Оборот</span><span><i style="background:var(--g)"></i>Наценка зеркал</span></div></div>
+    <div class="kpis">
+      <div class="glass kpi"><small>Оборот</small><b>${rub(t.revenue)}</b></div>
+      <div class="glass kpi"><small>Продаж</small><b>${fmt(t.orders,0)}</b></div>
+      <div class="glass kpi"><small>Средний чек</small><b>${rub(t.avg)}</b></div>
+      <div class="glass kpi"><small>Наценка зеркал</small><b style="color:var(--g)">${rub(t.markup)}</b></div>
+      <div class="glass kpi"><small>Пользователей</small><b>${fmt(t.users,0)}</b></div>
+      <div class="glass kpi"><small>Новых в зеркалах</small><b>+${fmt(t.new_mirror_users,0)}</b></div></div>
+    <div class="sec"><h2>Топ стран</h2></div>
+    <div class="glass list" style="margin-bottom:22px">${d.countries.length?d.countries.map(c=>`<div class="tc"><div class="t1"><div>${c.flag} ${esc(c.name)}</div><span>${c.orders} шт · ${fmt(c.sum,0)} ₽</span></div><div class="tb"><i style="width:${c.orders/topc*100}%"></i></div></div>`).join(''):'<div class="tc" style="color:var(--mut)">Продаж за период нет</div>'}</div>
+    <div class="sec"><h2>Зеркала</h2><em>${t.mirrors_active} из ${t.mirrors} активны</em></div>
+    <div class="glass list">${d.mirrors.length?d.mirrors.map(m=>`<div class="row"><div class="ic" style="background:rgba(124,92,255,.16);color:#b6a5ff">${ico('mirror')}</div><div class="tx"><b>${esc(m.name)}</b><span>${m.orders} продаж · оборот ${fmt(m.sum,0)} ₽</span></div><div class="am" style="color:var(--g)">+${fmt(m.markup,0)} ₽</div></div>`).join(''):'<div class="tc" style="color:var(--mut)">Продаж через зеркала нет</div>'}</div></div>`;
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('.chart .bar');
+  if(b){stSel=+b.dataset.i;$$('.chart .bar').forEach(x=>x.classList.toggle('sel',x===b));$('#ci').innerHTML=selInfo();hap('light');return}
+  const p=e.target.closest('[data-act="stdays"]');
+  if(p){stDays=+p.dataset.v;hap('medium');stData=null;renderStats()}
+});
+function renderAll(first){renderHome(first);renderPay();renderGuide();ensureAdminTab()}
 async function load(first){
   try{S=await api('me');renderAll(first)}
   catch(e){$('#t0').innerHTML=`<div class="glass empty" style="margin-top:80px"><div class="big">🔌</div><h3>Не удалось загрузить</h3><p>${esc(e.message)}</p><button class="btn vio" style="margin-top:18px" id="retry">Повторить</button></div>`;$('#retry').onclick=()=>load()}
@@ -6670,6 +7317,7 @@ if __name__ == "__main__":
 
     start_all_mirrors()
     miniapp_start(globals())
+    sbp_start_poller()
     print(f"✅ Зеркал запущено: {len(get_active_mirrors())}")
     print("=" * 55)
     while True:
