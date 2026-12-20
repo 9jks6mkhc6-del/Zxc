@@ -399,6 +399,8 @@ _ensure_column("orders", "mirror_id", "INTEGER DEFAULT 0")
 _ensure_column("orders", "mirror_markup", "REAL DEFAULT 0")
 _ensure_column("orders", "source_price", "REAL DEFAULT 0")
 _ensure_column("mirrors", "owner_id", "INTEGER DEFAULT 0")
+_ensure_column("mirrors", "photo_mode", "TEXT DEFAULT 'default'")   # default | custom | none
+_ensure_column("mirrors", "photo_b64", "TEXT DEFAULT ''")
 _ensure_column("users", "partner_balance", "REAL DEFAULT 0")
 
 MIN_WITHDRAW = 350  # Минимальная сумма для заявки на вывод партнёрского баланса, ₽ (1⭐=1₽)
@@ -678,11 +680,30 @@ def get_user_mirrors(user_id):
         cur.execute("SELECT id, name, token, markup, active, created, owner_id FROM mirrors WHERE owner_id=? ORDER BY id DESC", (user_id,))
         return cur.fetchall()
 
-def add_mirror(name, token, markup, owner_id=0):
+def get_mirror_photo(mirror_id):
+    with db_lock:
+        cur.execute("SELECT COALESCE(photo_mode,'default'), COALESCE(photo_b64,'') FROM mirrors WHERE id=?", (mirror_id,))
+        r = cur.fetchone()
+    return (r[0], r[1]) if r else ("default", "")
+
+def set_mirror_photo(mirror_id, mode, b64=""):
+    with db_lock:
+        cur.execute("UPDATE mirrors SET photo_mode=?, photo_b64=? WHERE id=?", (mode, b64 if mode == "custom" else "", mirror_id))
+        conn.commit()
+
+def download_photo_b64(tb, message, max_bytes=3_000_000):
+    """Скачивает самое крупное фото из сообщения и возвращает base64 (или None, если слишком большое)."""
+    info = tb.get_file(message.photo[-1].file_id)
+    data = tb.download_file(info.file_path)
+    if not data or len(data) > max_bytes:
+        return None
+    return base64.b64encode(data).decode()
+
+def add_mirror(name, token, markup, owner_id=0, photo_mode="default", photo_b64=""):
     with db_lock:
         cur.execute(
-            "INSERT INTO mirrors (name, token, markup, active, created, owner_id) VALUES (?, ?, ?, 1, ?, ?)",
-            (name.strip(), token.strip(), float(markup), int(time.time()), int(owner_id))
+            "INSERT INTO mirrors (name, token, markup, active, created, owner_id, photo_mode, photo_b64) VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+            (name.strip(), token.strip(), float(markup), int(time.time()), int(owner_id), photo_mode, photo_b64 if photo_mode == "custom" else "")
         )
         conn.commit()
         return cur.lastrowid
@@ -808,7 +829,7 @@ def _start_mirror_bot(mirror_id, token):
         )
         kb.row(types.InlineKeyboardButton("👥 Рефералы", callback_data=f"mref:{mirror_id}"))
         kb.row(
-            types.InlineKeyboardButton("🆘 Поддержка", url=_support_url()),
+            types.InlineKeyboardButton("🆘 Поддержка", callback_data=f"mtk:{mirror_id}:menu:"),
             types.InlineKeyboardButton("📄 Документация", callback_data=f"mlegal:{mirror_id}")
         )
         return kb
@@ -821,9 +842,14 @@ def _start_mirror_bot(mirror_id, token):
         return kb
 
     def _mirror_send_main_menu(chat_id, user_id):
+        _mode, _b64 = get_mirror_photo(mirror_id)
+        if _mode == "none":
+            return mirror_bot.send_message(
+                chat_id, "<b>Главное меню</b>\n\nДобро пожаловать! Выберите нужный раздел ниже.",
+                reply_markup=_mirror_menu_for_user(user_id))
         return mirror_bot.send_photo(
             chat_id,
-            _image_file(MAIN_MENU_IMAGE_B64, "menu.jpg"),
+            _image_file(_b64 if (_mode == "custom" and _b64) else MAIN_MENU_IMAGE_B64, "menu.jpg"),
             caption="<b>Главное меню</b>\n\nДобро пожаловать! Выберите нужный раздел ниже.",
             parse_mode="HTML",
             reply_markup=_mirror_menu_for_user(user_id)
@@ -1291,6 +1317,11 @@ def _start_mirror_bot(mirror_id, token):
         mirror_bot.answer_callback_query(call.id)
         mirror_bot.send_message(call.from_user.id, "🎟 <b>Бонус-промокод</b>\n\nОтправьте промокод одним сообщением.")
         mirror_bot.register_next_step_handler_by_chat_id(call.from_user.id, _mirror_bonus_code_input)
+
+    @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith(f"mtk:{mirror_id}:"))
+    def mirror_tickets(call):
+        _, _, action, tid = (call.data.split(":", 3) + [""])[:4]
+        ticket_dispatch(mirror_bot, call, mirror_id, action, tid)
 
     @mirror_bot.callback_query_handler(func=lambda call: call.data.startswith("mref:"))
     def mirror_referrals(call):
@@ -2423,6 +2454,8 @@ def admin_menu():
     kb.row(types.InlineKeyboardButton("👮 Модераторы", callback_data="admin_moderators"))
     kb.row(types.InlineKeyboardButton("🎟 Промокоды", callback_data="admin_promos"),
            types.InlineKeyboardButton("👥 Рефералы", callback_data="admin_ref"))
+    _tk_n = open_tickets_count()
+    kb.row(types.InlineKeyboardButton(f"🎫 Тикеты ({_tk_n})" if _tk_n else "🎫 Тикеты", callback_data="atk:list:"))
     pending_count = len(get_pending_withdraw_requests())
     label = f"📥 Заявки ({pending_count})" if pending_count else "📥 Заявки"
     kb.row(types.InlineKeyboardButton(label, callback_data="admin_withdrawals"))
@@ -4529,11 +4562,7 @@ def transfer_receive(m):
 @bot.callback_query_handler(func=lambda call: call.data == "support")
 def support(call):
     bot.answer_callback_query(call.id)
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="home"))
-    bot.send_message(call.message.chat.id,
-        f"🆘 <b>Поддержка</b>\n\nПо вопросам обращайтесь: {ADMIN_USERNAME}",
-        reply_markup=kb)
+    _tk_menu(bot, call.message.chat.id, 0)
 
 # =========================================================
 # НАВИГАЦИЯ АДМИН-ПАНЕЛИ
@@ -4813,6 +4842,7 @@ def my_mirror_info(call):
     _, name, token, markup, active, created, owner_id = mirror
     kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(types.InlineKeyboardButton("🔴 Отключить" if active else "🟢 Включить", callback_data=f"my_mirror_toggle:{mid}"))
+    kb.add(types.InlineKeyboardButton("🖼 Фото", callback_data=f"my_mirror_photo:{mid}"))
     kb.add(types.InlineKeyboardButton("🗑 Удалить", callback_data=f"my_mirror_delete:{mid}"))
     kb.add(types.InlineKeyboardButton("◀️ Мои зеркала", callback_data="my_mirrors"))
     text = f"🪞 <b>{name}</b>\n\nСтатус: {'🟢 Включено' if active else '🔴 Отключено'}\nНаценка: <b>+{float(markup):g}%</b>"
@@ -4847,6 +4877,8 @@ def mirror_create_receive(message):
         mirror_create_state.pop(user_id,None)
         bot.send_message(user_id,"❌ Создание отменено.",reply_markup=main_menu()); return
     value=message.text.strip()
+    if state["step"] in ("photo","photo_wait"):
+        bot.send_message(user_id,"📷 Отправьте фото или нажмите «Без фото».",reply_markup=_mirror_photo_choice_kb()); return
     if state["step"]=="name":
         if len(value)>50:
             bot.send_message(user_id,"❌ Название слишком длинное. Максимум 50 символов."); return
@@ -4863,12 +4895,26 @@ def mirror_create_receive(message):
             bot.send_message(user_id,"❌ Введите число, например 20."); return
         if markup<0 or markup>10000:
             bot.send_message(user_id,"❌ Наценка должна быть от 0 до 10000%."); return
+        state["markup"]=markup; state["step"]="photo"
+        bot.send_message(user_id,"🖼 <b>Фото для главного меню зеркала</b>\n\nПоставить свою фотку или оставить без фото?",reply_markup=_mirror_photo_choice_kb())
+        return
+
+def _mirror_photo_choice_kb():
+    kb=types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("📷 Поставить свою фотку",callback_data="mcp:custom"))
+    kb.add(types.InlineKeyboardButton("🚫 Без фото",callback_data="mcp:none"))
+    return kb
+
+def _finalize_mirror_creation(user_id,state,photo_mode,photo_b64):
+    markup=state["markup"]
+    if True:
         if len(get_user_mirrors(user_id))>=2:
             mirror_create_state.pop(user_id,None)
             bot.send_message(user_id,"❌ Максимум 2 зеркала на пользователя.",reply_markup=main_menu()); return
         try:
-            mirror_id=add_mirror(state["name"],state["token"],markup,user_id)
+            mirror_id=add_mirror(state["name"],state["token"],markup,user_id,photo_mode,photo_b64)
         except sqlite3.IntegrityError:
+            mirror_create_state.pop(user_id,None)
             bot.send_message(user_id,"❌ Такой BOT TOKEN уже используется."); return
         mirror_create_state.pop(user_id,None)
         if not _start_mirror_bot(mirror_id,state["token"]):
@@ -4878,6 +4924,70 @@ def mirror_create_receive(message):
         except Exception: username="неизвестно"
         link=f"https://t.me/{username}" if username!="неизвестно" else ""
         bot.send_message(user_id,f"✅ <b>Зеркало создано</b>\n\n🤖 @{username}\n📈 Наценка: <b>+{markup:g}%</b>\n" + (f"🔗 {link}\n" if link else "") + "\nЛимит: <b>2 зеркала</b>",reply_markup=main_menu())
+
+@bot.callback_query_handler(func=lambda call: call.data in ("mcp:custom","mcp:none"))
+def mirror_create_photo_choice(call):
+    uid=call.from_user.id
+    st=mirror_create_state.get(uid)
+    if not st or st.get("step") not in ("photo","photo_wait"):
+        bot.answer_callback_query(call.id,"Создание зеркала не начато",show_alert=True); return
+    bot.answer_callback_query(call.id)
+    if call.data=="mcp:none":
+        _finalize_mirror_creation(uid,st,"none","")
+    else:
+        st["step"]="photo_wait"
+        bot.send_message(uid,"📷 Отправьте фото одним сообщением (как картинку, не файлом).")
+
+@bot.message_handler(content_types=["photo"],func=lambda m: m.from_user.id in mirror_create_state and mirror_create_state[m.from_user.id].get("step")=="photo_wait")
+def mirror_create_photo(message):
+    uid=message.from_user.id
+    st=mirror_create_state.get(uid)
+    try: b64=download_photo_b64(bot,message)
+    except Exception: b64=None
+    if not b64:
+        bot.send_message(uid,"❌ Не удалось загрузить фото (максимум 3 МБ). Попробуйте другое или нажмите «Без фото».",reply_markup=_mirror_photo_choice_kb()); return
+    _finalize_mirror_creation(uid,st,"custom",b64)
+
+# --- смена фото у существующего зеркала ---
+@bot.callback_query_handler(func=lambda call: call.data.startswith("my_mirror_photo:"))
+def my_mirror_photo(call):
+    mid=int(call.data.split(":",1)[1]); mirror=get_mirror(mid)
+    if not mirror or mirror[6]!=call.from_user.id:
+        bot.answer_callback_query(call.id,"⛔ Доступ запрещён",show_alert=True); return
+    mode,_=get_mirror_photo(mid)
+    kb=types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("📷 Поставить свою фотку",callback_data=f"my_mirror_photo_set:{mid}:custom"))
+    kb.add(types.InlineKeyboardButton("🚫 Без фото",callback_data=f"my_mirror_photo_set:{mid}:none"))
+    kb.add(types.InlineKeyboardButton("🖼 Стандартное",callback_data=f"my_mirror_photo_set:{mid}:default"))
+    kb.add(types.InlineKeyboardButton("◀️ Назад",callback_data=f"my_mirror:{mid}"))
+    cur_t={"custom":"своё фото","none":"без фото","default":"стандартное"}.get(mode,"стандартное")
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.message.chat.id,f"🖼 <b>Фото зеркала «{mirror[1]}»</b>\n\nСейчас: <b>{cur_t}</b>",reply_markup=kb)
+
+def _mirror_photo_receive(message,mid):
+    mirror=get_mirror(mid)
+    if not mirror or mirror[6]!=message.from_user.id: return
+    if message.content_type!="photo":
+        bot.send_message(message.chat.id,"❌ Отменено. Нужно прислать именно фото."); return
+    try: b64=download_photo_b64(bot,message)
+    except Exception: b64=None
+    if not b64:
+        bot.send_message(message.chat.id,"❌ Не удалось загрузить фото (максимум 3 МБ)."); return
+    set_mirror_photo(mid,"custom",b64)
+    bot.send_message(message.chat.id,"✅ Фото обновлено. Оно появится в главном меню зеркала.")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("my_mirror_photo_set:"))
+def my_mirror_photo_set(call):
+    _,mid_s,mode=call.data.split(":"); mid=int(mid_s); mirror=get_mirror(mid)
+    if not mirror or mirror[6]!=call.from_user.id or mode not in ("custom","none","default"):
+        bot.answer_callback_query(call.id,"⛔ Доступ запрещён",show_alert=True); return
+    bot.answer_callback_query(call.id)
+    if mode=="custom":
+        bot.send_message(call.message.chat.id,"📷 Отправьте новое фото одним сообщением.")
+        bot.register_next_step_handler_by_chat_id(call.from_user.id,lambda m:_mirror_photo_receive(m,mid))
+    else:
+        set_mirror_photo(mid,mode)
+        bot.send_message(call.message.chat.id,"✅ Готово: "+("без фото." if mode=="none" else "стандартное фото."))
 
 # =========================================================
 # АДМИН: ЗЕРКАЛА
@@ -6102,6 +6212,285 @@ def referrals_screen(call):
     bot.answer_callback_query(call.id)
 
 
+# ---------- 7. Тикеты поддержки ----------
+import html as _html
+
+cur.execute("""CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, mirror_id INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'open', created INTEGER, updated INTEGER)""")
+cur.execute("""CREATE TABLE IF NOT EXISTS ticket_msgs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, sender TEXT, text TEXT, created INTEGER)""")
+conn.commit()
+MAX_OPEN_TICKETS = 3
+
+
+def _tk_cb(mirror_id, action, tid=""):
+    return f"mtk:{mirror_id}:{action}:{tid}" if mirror_id else f"tk:{action}:{tid}"
+
+
+def open_tickets_count():
+    with db_lock:
+        cur.execute("SELECT COUNT(*) FROM tickets WHERE status='open'")
+        return cur.fetchone()[0]
+
+
+def _tk_get(tid):
+    with db_lock:
+        cur.execute("SELECT id, user_id, mirror_id, status, created FROM tickets WHERE id=?", (tid,))
+        return cur.fetchone()
+
+
+def _tk_add_msg(tid, sender, text):
+    with db_lock:
+        cur.execute("INSERT INTO ticket_msgs (ticket_id, sender, text, created) VALUES (?, ?, ?, ?)",
+                    (tid, sender, text, int(time.time())))
+        cur.execute("UPDATE tickets SET updated=? WHERE id=?", (int(time.time()), tid))
+        conn.commit()
+
+
+def _tk_history(tid, limit=8):
+    with db_lock:
+        cur.execute("SELECT sender, text, created FROM ticket_msgs WHERE ticket_id=? ORDER BY id DESC LIMIT ?", (tid, limit))
+        rows = cur.fetchall()[::-1]
+    return "\n\n".join(
+        f"{'👤 Вы' if s == 'user' else '🛟 Поддержка'} · {time.strftime('%d.%m %H:%M', time.localtime(c))}\n{_html.escape(t)}"
+        for s, t, c in rows)
+
+
+def _tk_source(mirror_id):
+    if not mirror_id:
+        return "основной бот"
+    m = get_mirror(mirror_id)
+    return f"зеркало «{_html.escape(m[1])}»" if m else f"зеркало #{mirror_id}"
+
+
+def _tk_admin_kb(tid):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.row(types.InlineKeyboardButton("💬 Ответить", callback_data=f"atk:reply:{tid}"),
+           types.InlineKeyboardButton("✅ Закрыть", callback_data=f"atk:close:{tid}"))
+    return kb
+
+
+def _tk_notify_admin(tid, user, text, new):
+    t = _tk_get(tid)
+    who = f"@{user.username}" if getattr(user, "username", None) else (user.first_name or "")
+    head = "🎫 <b>Новый тикет" if new else "💬 <b>Ответ в тикете"
+    try:
+        bot.send_message(ADMIN_ID, f"{head} #{tid}</b>\n📍 {_tk_source(t[2])}\n👤 {who} (<code>{t[1]}</code>)\n\n{_html.escape(text)}",
+                         reply_markup=_tk_admin_kb(tid))
+    except Exception as e:
+        logger.error(f"ticket notify admin: {e}")
+
+
+def _tk_user_kb(mirror_id, tid, status="open", back=None):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    if status == "open":
+        kb.add(types.InlineKeyboardButton("✍️ Ответить", callback_data=_tk_cb(mirror_id, "reply", tid)))
+        kb.add(types.InlineKeyboardButton("✅ Закрыть тикет", callback_data=_tk_cb(mirror_id, "close", tid)))
+    if back:
+        kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data=back))
+    return kb
+
+
+def _tk_menu(sender, chat_id, mirror_id):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("✍️ Новое обращение", callback_data=_tk_cb(mirror_id, "new")))
+    kb.add(types.InlineKeyboardButton("📂 Мои обращения", callback_data=_tk_cb(mirror_id, "list")))
+    if ADMIN_USERNAME:
+        kb.add(types.InlineKeyboardButton(f"💬 Написать напрямую {ADMIN_USERNAME}", url=f"https://t.me/{ADMIN_USERNAME.lstrip('@')}"))
+    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data=f"mroot:{mirror_id}" if mirror_id else "home"))
+    sender.send_message(chat_id, "🆘 <b>Поддержка</b>\n\nОпишите проблему — ответим прямо здесь, в боте.", reply_markup=kb)
+
+
+def _tk_text_ok(sender, message):
+    if message.content_type != "text" or (message.text or "").startswith("/"):
+        sender.send_message(message.chat.id, "❌ Отменено. Для обращения нужен обычный текст.")
+        return False
+    if len(message.text) > 3000:
+        sender.send_message(message.chat.id, "❌ Слишком длинное сообщение (максимум 3000 символов).")
+        return False
+    return True
+
+
+def _tk_create(sender, message, mirror_id):
+    if not _tk_text_ok(sender, message):
+        return
+    uid = message.from_user.id
+    now = int(time.time())
+    with db_lock:
+        cur.execute("SELECT COUNT(*) FROM tickets WHERE user_id=? AND status='open'", (uid,))
+        if cur.fetchone()[0] >= MAX_OPEN_TICKETS:
+            sender.send_message(uid, f"❌ У вас уже {MAX_OPEN_TICKETS} открытых обращения. Закройте старые или дополните их.")
+            return
+        cur.execute("INSERT INTO tickets (user_id, mirror_id, status, created, updated) VALUES (?, ?, 'open', ?, ?)",
+                    (uid, mirror_id or 0, now, now))
+        tid = cur.lastrowid
+        conn.commit()
+    _tk_add_msg(tid, "user", message.text)
+    sender.send_message(uid, f"✅ <b>Обращение #{tid} создано</b>\n\nМы ответим в этом боте.",
+                        reply_markup=_tk_user_kb(mirror_id, tid))
+    _tk_notify_admin(tid, message.from_user, message.text, True)
+
+
+def _tk_user_reply(sender, message, mirror_id, tid):
+    if not _tk_text_ok(sender, message):
+        return
+    t = _tk_get(tid)
+    if not t or t[1] != message.from_user.id or t[3] != "open":
+        sender.send_message(message.chat.id, "❌ Тикет закрыт или не найден.")
+        return
+    _tk_add_msg(tid, "user", message.text)
+    sender.send_message(message.chat.id, f"✅ Ответ в тикете #{tid} отправлен.", reply_markup=_tk_user_kb(mirror_id, tid))
+    _tk_notify_admin(tid, message.from_user, message.text, False)
+
+
+def _tk_send_user(tid, text, with_kb=True):
+    t = _tk_get(tid)
+    if not t:
+        return False
+    uid, mid = t[1], t[2]
+    inst = mirror_instances.get(mid) if mid else None
+    for sender in ([inst] if inst else []) + [bot]:
+        try:
+            sender.send_message(uid, text, reply_markup=_tk_user_kb(mid if sender is inst else 0, tid, t[3]) if with_kb else None)
+            return True
+        except Exception:
+            continue
+    return deliver_to_user(uid, text)
+
+
+def ticket_dispatch(sender, call, mirror_id, action, tid):
+    uid, chat = call.from_user.id, call.message.chat.id
+    back = f"mroot:{mirror_id}" if mirror_id else "home"
+    if action == "menu":
+        sender.answer_callback_query(call.id)
+        _tk_menu(sender, chat, mirror_id)
+    elif action == "new":
+        with db_lock:
+            cur.execute("SELECT COUNT(*) FROM tickets WHERE user_id=? AND status='open'", (uid,))
+            n = cur.fetchone()[0]
+        if n >= MAX_OPEN_TICKETS:
+            sender.answer_callback_query(call.id, f"❌ Уже {MAX_OPEN_TICKETS} открытых обращения. Закройте или дополните старые.", show_alert=True)
+            return
+        sender.answer_callback_query(call.id)
+        sender.send_message(uid, "✍️ <b>Новое обращение</b>\n\nОпишите проблему одним сообщением (номер заказа, что случилось).")
+        sender.register_next_step_handler_by_chat_id(uid, lambda m: _tk_create(sender, m, mirror_id))
+    elif action == "list":
+        sender.answer_callback_query(call.id)
+        with db_lock:
+            cur.execute("SELECT id, status, updated FROM tickets WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,))
+            rows = cur.fetchall()
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        for i, st, up in rows:
+            kb.add(types.InlineKeyboardButton(f"{'🟢' if st == 'open' else '⚪️'} Тикет #{i} · {time.strftime('%d.%m', time.localtime(up))}",
+                                              callback_data=_tk_cb(mirror_id, "view", i)))
+        kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data=_tk_cb(mirror_id, "menu")))
+        sender.send_message(chat, "📂 <b>Ваши обращения</b>" if rows else "📂 Обращений пока нет.", reply_markup=kb)
+    else:
+        try:
+            tid = int(tid)
+        except ValueError:
+            return
+        t = _tk_get(tid)
+        if not t or t[1] != uid:
+            sender.answer_callback_query(call.id, "❌ Тикет не найден", show_alert=True)
+            return
+        if action == "view":
+            sender.answer_callback_query(call.id)
+            sender.send_message(chat, f"🎫 <b>Тикет #{tid}</b> · {'открыт' if t[3] == 'open' else 'закрыт'}\n\n{_tk_history(tid)}",
+                                reply_markup=_tk_user_kb(mirror_id, tid, t[3], _tk_cb(mirror_id, "list")))
+        elif action == "reply":
+            if t[3] != "open":
+                sender.answer_callback_query(call.id, "Тикет закрыт", show_alert=True)
+                return
+            sender.answer_callback_query(call.id)
+            sender.send_message(uid, f"✍️ Напишите ответ в тикет #{tid} одним сообщением.")
+            sender.register_next_step_handler_by_chat_id(uid, lambda m: _tk_user_reply(sender, m, mirror_id, tid))
+        elif action == "close":
+            with db_lock:
+                cur.execute("UPDATE tickets SET status='closed', updated=? WHERE id=?", (int(time.time()), tid))
+                conn.commit()
+            sender.answer_callback_query(call.id, "✅ Тикет закрыт")
+            sender.send_message(chat, f"✅ Тикет #{tid} закрыт. Если проблема осталась — создайте новое обращение.")
+            try:
+                bot.send_message(ADMIN_ID, f"✅ Пользователь закрыл тикет #{tid}.")
+            except Exception:
+                pass
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("tk:"))
+def tk_main_cb(call):
+    _, action, tid = (call.data.split(":", 2) + [""])[:3]
+    ticket_dispatch(bot, call, 0, action, tid)
+
+
+# --- админ ---
+
+def _tk_admin_list_view():
+    with db_lock:
+        cur.execute("SELECT id, user_id, mirror_id, updated FROM tickets WHERE status='open' ORDER BY updated DESC LIMIT 20")
+        rows = cur.fetchall()
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for i, u, m, up in rows:
+        kb.add(types.InlineKeyboardButton(f"🟢 #{i} · {u} · {'зеркало' if m else 'основной'} · {time.strftime('%d.%m %H:%M', time.localtime(up))}",
+                                          callback_data=f"atk:view:{i}"))
+    kb.add(types.InlineKeyboardButton("◀️ Админ-панель", callback_data="admin_panel"))
+    return ("🎫 <b>ОТКРЫТЫЕ ТИКЕТЫ</b>" if rows else "🎫 Открытых тикетов нет 🎉"), kb
+
+
+def _tk_admin_text(tid):
+    t = _tk_get(tid)
+    hist = _tk_history(tid, 6).replace("👤 Вы", "👤 Клиент")
+    return f"🎫 <b>Тикет #{tid}</b> · {'открыт' if t[3] == 'open' else 'закрыт'}\n📍 {_tk_source(t[2])}\n👤 <code>{t[1]}</code>\n\n{hist}"
+
+
+def _tk_admin_reply_input(message, tid):
+    if message.content_type != "text" or (message.text or "").startswith("/"):
+        bot.send_message(message.chat.id, "❌ Ответ отменён.")
+        return
+    t = _tk_get(tid)
+    if not t:
+        return
+    _tk_add_msg(tid, "admin", message.text)
+    ok = _tk_send_user(tid, f"🛟 <b>Ответ поддержки · тикет #{tid}</b>\n\n{_html.escape(message.text)}")
+    bot.send_message(message.chat.id, "✅ Ответ отправлен." if ok else "⚠️ Не удалось доставить (пользователь заблокировал бота). Ответ сохранён.",
+                     reply_markup=_tk_admin_kb(tid))
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("atk:"))
+def tk_admin_cb(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "⛔ Доступ запрещён!", show_alert=True)
+        return
+    _, action, tid = (call.data.split(":", 2) + [""])[:3]
+    if action == "list":
+        text, kb = _tk_admin_list_view()
+        _admin_edit(call, text, kb)
+        bot.answer_callback_query(call.id)
+        return
+    try:
+        tid = int(tid)
+    except ValueError:
+        return
+    if not _tk_get(tid):
+        bot.answer_callback_query(call.id, "Тикет не найден", show_alert=True)
+        return
+    if action == "view":
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, _tk_admin_text(tid), reply_markup=_tk_admin_kb(tid))
+    elif action == "reply":
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, f"💬 Введите ответ для тикета #{tid} (одним сообщением, /cancel — отмена).")
+        bot.register_next_step_handler_by_chat_id(call.message.chat.id, lambda m: _tk_admin_reply_input(m, tid))
+    elif action == "close":
+        with db_lock:
+            cur.execute("UPDATE tickets SET status='closed', updated=? WHERE id=?", (int(time.time()), tid))
+            conn.commit()
+        _tk_send_user(tid, f"✅ <b>Тикет #{tid} закрыт.</b>\nЕсли вопрос остался — создайте новое обращение в разделе «Поддержка».", with_kb=False)
+        bot.answer_callback_query(call.id, "✅ Закрыт")
+        bot.send_message(call.message.chat.id, f"✅ Тикет #{tid} закрыт.")
+
+
 # ---------- 6. Статистика для мини-аппа (только админ) ----------
 
 def stats_for_miniapp(days):
@@ -6222,6 +6611,23 @@ def _clean_name(name):
     return name
 
 
+def _clean_photo(mode, b64):
+    """Проверяет фото из мини-аппа. Возвращает (mode, b64)."""
+    if mode == "none":
+        return "none", ""
+    if mode != "custom":
+        raise ApiError("Выберите фото или «Без фото»")
+    try:
+        raw = __import__("base64").b64decode(str(b64 or ""), validate=True)
+    except Exception:
+        raise ApiError("Не удалось прочитать фото")
+    if len(raw) > 3_000_000:
+        raise ApiError("Фото слишком большое (максимум 3 МБ)")
+    if not (raw.startswith(b"\xff\xd8\xff") or raw.startswith(b"\x89PNG")):
+        raise ApiError("Поддерживаются только JPG и PNG")
+    return "custom", str(b64)
+
+
 def _clean_markup(v):
     try:
         v = float(str(v).replace(",", "."))
@@ -6273,7 +6679,7 @@ class LiveBackend:
                 "id": mid, "name": name, "username": self._username(mid, token),
                 "markup": float(markup or 0), "active": bool(active),
                 "online": mid in c["mirror_instances"], "created": int(created or 0),
-                "earned": round(earned, 2), "orders": orders,
+                "earned": round(earned, 2), "orders": orders, "photo": c["get_mirror_photo"](mid)[0],
             })
         with c["db_lock"]:
             c["cur"].execute(
@@ -6309,16 +6715,17 @@ class LiveBackend:
         me = _tg_get_me(token)
         return {"username": me.get("username", ""), "name": me.get("first_name", "")}
 
-    def create(self, user, name, token, markup):
+    def create(self, user, name, token, markup, photo_mode=None, photo=None):
         uid = user["id"]
         c = self.c
         name, markup = _clean_name(name), _clean_markup(markup)
+        photo_mode, photo = _clean_photo(photo_mode, photo)
         if len(c["get_user_mirrors"](uid)) >= MAX_MIRRORS:
             raise ApiError(f"Максимум {MAX_MIRRORS} зеркала на пользователя")
         info = self.check_token(user, token)
         token = token.strip()
         try:
-            mid = c["add_mirror"](name, token, markup, uid)
+            mid = c["add_mirror"](name, token, markup, uid, photo_mode, photo)
         except sqlite3.IntegrityError:
             raise ApiError("Этот токен уже используется")
         if not c["_start_mirror_bot"](mid, token):
@@ -6326,6 +6733,12 @@ class LiveBackend:
             raise ApiError("Не удалось запустить бота. Проверьте токен")
         self._uname[mid] = info["username"]
         return {"id": mid, "username": info["username"], "name": name, "markup": markup}
+
+    def set_photo(self, user, mid, photo_mode, photo):
+        m = self._own(user["id"], mid)
+        photo_mode, photo = _clean_photo(photo_mode, photo)
+        self.c["set_mirror_photo"](m[0], photo_mode, photo)
+        return {"photo": photo_mode}
 
     def toggle(self, user, mid):
         m = self._own(user["id"], mid)
@@ -6394,7 +6807,7 @@ class DemoBackend:
         self.seq = 2
         self.mirrors = [{
             "id": 1, "name": "Номера Premium", "username": "nomera_premium_bot", "markup": 25.0,
-            "active": True, "online": True, "created": now - 86400 * 9, "earned": 412.0, "orders": 17,
+            "active": True, "online": True, "created": now - 86400 * 9, "earned": 412.0, "orders": 17, "photo": "default",
         }]
         self.wd = [
             {"id": 3, "amount": 520.0, "status": "completed", "created": now - 86400 * 6, "done": now - 86400 * 5},
@@ -6421,15 +6834,21 @@ class DemoBackend:
         time.sleep(0.6)
         return {"username": "shop_" + token[:4] + "_bot", "name": "Мой магазин"}
 
-    def create(self, user, name, token, markup):
+    def set_photo(self, user, mid, photo_mode, photo):
+        with self.lock:
+            self._find(mid)["photo"] = _clean_photo(photo_mode, photo)[0]
+            return {"photo": self._find(mid)["photo"]}
+
+    def create(self, user, name, token, markup, photo_mode=None, photo=None):
         name, markup = _clean_name(name), _clean_markup(markup)
+        photo_mode, photo = _clean_photo(photo_mode, photo)
         info = self.check_token(user, token)
         with self.lock:
             if len(self.mirrors) >= MAX_MIRRORS:
                 raise ApiError(f"Максимум {MAX_MIRRORS} зеркала на пользователя")
             self.seq += 1
             self.mirrors.append({"id": self.seq, "name": name, "username": info["username"], "markup": markup,
-                                 "active": True, "online": True, "created": int(time.time()), "earned": 0.0, "orders": 0})
+                                 "active": True, "online": True, "created": int(time.time()), "earned": 0.0, "orders": 0, "photo": photo_mode})
         return {"id": self.seq, "username": info["username"], "name": name, "markup": markup}
 
     def _find(self, mid):
@@ -6529,7 +6948,8 @@ def _rate_ok(uid):
 ROUTES = {
     "me": lambda b, u, d: b.me(u),
     "check_token": lambda b, u, d: b.check_token(u, d.get("token")),
-    "create": lambda b, u, d: b.create(u, d.get("name"), d.get("token"), d.get("markup")),
+    "create": lambda b, u, d: b.create(u, d.get("name"), d.get("token"), d.get("markup"), d.get("photo_mode"), d.get("photo")),
+    "set_photo": lambda b, u, d: b.set_photo(u, d.get("id"), d.get("photo_mode"), d.get("photo")),
     "toggle": lambda b, u, d: b.toggle(u, d.get("id")),
     "set_markup": lambda b, u, d: b.set_markup(u, d.get("id"), d.get("markup")),
     "delete": lambda b, u, d: b.delete(u, d.get("id")),
@@ -6594,7 +7014,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"ok": False, "error": "not found"})
         try:
             n = int(self.headers.get("Content-Length", "0"))
-            if n > 65536:
+            if n > (4_000_000 if path in ("/api/create", "/api/set_photo") else 65536):
                 return self._send(413, {"ok": False, "error": "too large"})
             data = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
@@ -6777,7 +7197,7 @@ svg.i{width:1.15em;height:1.15em;fill:none;stroke:currentColor;stroke-width:1.9;
 .mstats b{font:700 15px var(--fd);letter-spacing:-.03em}
 .mstats .g b{color:var(--g)}
 .macts{display:flex;gap:8px}
-.macts button{flex:1;display:flex;align-items:center;justify-content:center;gap:7px;padding:12px;border-radius:14px;background:var(--glass2);border:1px solid var(--line);font-weight:700;font-size:13.5px;transition:transform .2s var(--spring),background .2s}
+.macts button{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;padding:12px 8px;border-radius:14px;background:var(--glass2);border:1px solid var(--line);font-weight:700;font-size:13.5px;transition:transform .2s var(--spring),background .2s}
 .macts button:active{transform:scale(.94);background:rgba(255,255,255,.15)}
 .macts .x{flex:none;width:46px;color:var(--r)}
 
@@ -6896,6 +7316,16 @@ svg.i{width:1.15em;height:1.15em;fill:none;stroke:currentColor;stroke-width:1.9;
 .cfm{display:flex;justify-content:space-between;align-items:center;padding:16px;border-radius:18px;background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.07);margin-bottom:16px}
 .cfm b.v{font:800 24px var(--fd);letter-spacing:-.04em;color:var(--g)}
 
+.phs{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
+.phc{position:relative;display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;padding:20px 12px 16px;border-radius:22px;background:var(--glass);border:1.5px solid var(--line);transition:.35s var(--spring)}
+.phc:active{transform:scale(.95)}
+.phc .pi{width:52px;height:52px;border-radius:17px;display:grid;place-items:center;font-size:24px;background:rgba(255,255,255,.08);margin-bottom:4px;transition:.3s}
+.phc b{font:700 14px/1.2 var(--fd);letter-spacing:-.02em}.phc span{font-size:12px;color:var(--mut)}
+.phc.on{border-color:transparent;background:linear-gradient(135deg,rgba(124,92,255,.35),rgba(255,78,205,.22));box-shadow:0 12px 30px -12px var(--v),inset 0 0 0 1.5px rgba(255,255,255,.28)}
+.phc.on .pi{background:linear-gradient(135deg,var(--v),var(--p));box-shadow:0 8px 20px -6px var(--v)}
+.phprev{position:relative;margin:0 auto 14px;width:100%;max-width:300px;aspect-ratio:4/3;border-radius:20px;overflow:hidden;border:1px solid var(--line);box-shadow:0 18px 40px -16px rgba(0,0,0,.8);animation:in .5s var(--out) both}
+.phprev img{width:100%;height:100%;object-fit:cover;display:block}
+.phprev em{position:absolute;left:10px;bottom:10px;font-style:normal;font-size:11.5px;font-weight:800;padding:5px 10px;border-radius:99px;background:rgba(7,6,13,.72);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
 .seg{display:flex;gap:6px;padding:5px;border-radius:16px;background:var(--glass);border:1px solid var(--line);margin-bottom:14px}
 .seg button{flex:1;padding:10px 0;border-radius:12px;font-weight:800;font-size:13px;color:var(--mut);transition:.3s var(--out)}
 .seg button.on{color:#fff;background:linear-gradient(135deg,rgba(124,92,255,.6),rgba(255,78,205,.45));box-shadow:0 6px 18px -8px var(--v)}
@@ -6930,6 +7360,7 @@ svg.i{width:1.15em;height:1.15em;fill:none;stroke:currentColor;stroke-width:1.9;
 <svg width="0" height="0" style="position:absolute"><defs>
   <linearGradient id="rg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#b6ff5c"/><stop offset="1" stop-color="#22d3ee"/></linearGradient>
   <symbol id="i-mirror" viewBox="0 0 24 24"><ellipse cx="12" cy="9.5" rx="6.6" ry="7.6"/><path d="M12 17.2V21M8.8 21h6.4M8.6 7.2c.7-1.3 1.9-2 3.4-2.1"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3.5"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5.5L8 20"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3.5 6h17M9 6V4h6v2M6 6l1 14h10l1-14M10 10v6M14 10v6"/></symbol>
   <symbol id="i-ext" viewBox="0 0 24 24"><path d="M7 17 17 7M8 7h9v9"/></symbol>
@@ -7076,7 +7507,7 @@ function mirrorCard(m){
       <div class="minfo"><h3>${esc(m.name)}</h3><a>${'<i class="dot '+(m.online?'on':'')+'"></i>'}${m.username?'@'+esc(m.username):'бот'} · ${m.active?(m.online?'онлайн':'запуск…'):'выключено'}</a></div>
       <label class="switch"><input type="checkbox" data-act="toggle" ${m.active?'checked':''}><span></span></label></div>
     <div class="mstats"><div><small>Наценка</small><b>+${fmt(m.markup)}%</b></div><div><small>Заказов</small><b>${fmt(m.orders,0)}</b></div><div class="g"><small>Заработано</small><b>${rub(m.earned)}</b></div></div>
-    <div class="macts"><button data-act="edit">${ico('pct')}Наценка</button>${link?`<button data-act="open" data-url="${esc(link)}">${ico('ext')}Открыть</button>`:''}<button class="x" data-act="del" aria-label="Удалить">${ico('trash')}</button></div>
+    <div class="macts"><button data-act="edit">${ico('pct')}Наценка</button><button data-act="photo">${ico('image')}Фото</button>${link?`<button data-act="open" data-url="${esc(link)}">${ico('ext')}Открыть</button>`:''}<button class="x" data-act="del" aria-label="Удалить">${ico('trash')}</button></div>
   </article>`;
 }
 function bindTilt(){
@@ -7183,10 +7614,30 @@ function bindMarkup(get,set){
   r.style.setProperty('--pct',Math.min(100,get())+'%');paint();
 }
 
+/* ── фото зеркала ── */
+function resizeImage(file){return new Promise((res,rej)=>{const img=new Image(),u=URL.createObjectURL(file);
+  img.onload=()=>{const k=Math.min(1,1024/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);
+    c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(u);res(c.toDataURL('image/jpeg',.86).split(',')[1])};
+  img.onerror=()=>rej(new Error('Не удалось прочитать фото'));img.src=u})}
+function photoBlock(P){
+  return `<div class="phs"><button class="phc ${P.mode==='custom'?'on':''}" data-ph="custom"><div class="pi">${ico('image')}</div><b>Поставить свою фотку</b><span>${P.b64?'Выбрать другую':'Из галереи'}</span></button>
+    <button class="phc ${P.mode==='none'?'on':''}" data-ph="none"><div class="pi">${ico('x')}</div><b>Без фото</b><span>Только текстовое меню</span></button></div>
+    <input type="file" id="phf" accept="image/*" hidden><div id="php">${P.mode==='custom'&&P.b64?`<div class="phprev"><img src="data:image/jpeg;base64,${P.b64}" alt=""><em>Так будет в меню</em></div>`:''}</div>`;
+}
+function bindPhoto(P,onChange){
+  const f=$('#phf');
+  const upd=()=>{$$('.phc').forEach(c=>c.classList.toggle('on',c.dataset.ph===P.mode));
+    $('#php').innerHTML=P.mode==='custom'&&P.b64?`<div class="phprev"><img src="data:image/jpeg;base64,${P.b64}" alt=""><em>Так будет в меню</em></div>`:'';
+    $$('.phc[data-ph="custom"] span').forEach(x=>x.textContent=P.b64?'Выбрать другую':'Из галереи');onChange()};
+  $$('.phc').forEach(c=>c.onclick=()=>{hap('medium');if(c.dataset.ph==='none'){P.mode='none';P.b64='';upd()}else f.click()});
+  f.onchange=async()=>{const file=f.files[0];f.value='';if(!file)return;
+    try{P.b64=await resizeImage(file);P.mode='custom';upd();note('success')}catch(e){toast(e.message,'err')}};
+}
+
 /* ── мастер создания ── */
 function wizard(){
-  const W={step:1,name:'',token:'',info:null,markup:20,busy:false};let tkTimer=null,tkSeq=0;
-  const dots=()=>`<div class="dots">${[1,2,3].map(i=>`<i class="${W.step>=i?'d':''}"></i>`).join('')}</div>`;
+  const W={step:1,name:'',token:'',info:null,markup:20,busy:false,photo:{mode:'',b64:''}};let tkTimer=null,tkSeq=0;
+  const dots=()=>`<div class="dots">${[1,2,3,4].map(i=>`<i class="${W.step>=i?'d':''}"></i>`).join('')}</div>`;
   const draw=()=>{
     const b=sbody();
     if(W.step===1)b.innerHTML=`${dots()}<h2>Как назовём зеркало?</h2><p class="lead">Название видите вы — так проще различать зеркала в списке.</p>
@@ -7198,7 +7649,9 @@ function wizard(){
       <div class="fld" id="tf"><input class="mono" id="ft" placeholder=" " autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(W.token)}"><label>BOT TOKEN</label><button class="paste" id="pp">${ico('paste')}Вставить</button></div>
       <div class="tkstat" id="tks"></div>
       <button class="btn vio" id="nx" disabled>Далее →</button>`;
-    if(W.step===3)b.innerHTML=`${dots()}<h2>Ваша наценка</h2><p class="lead">Сколько процентов добавить к базовой цене. Вся разница — ваш доход.</p>${markupBlock(W.markup)}
+    if(W.step===3)b.innerHTML=`${dots()}<h2>Фото для меню</h2><p class="lead">Поставьте свою картинку в главное меню зеркала или оставьте без фото.</p>${photoBlock(W.photo)}
+      <button class="btn vio" id="nx" ${W.photo.mode==='none'||(W.photo.mode==='custom'&&W.photo.b64)?'':'disabled'}>Далее →</button>`;
+    if(W.step===4)b.innerHTML=`${dots()}<h2>Ваша наценка</h2><p class="lead">Сколько процентов добавить к базовой цене. Вся разница — ваш доход.</p>${markupBlock(W.markup)}
       <button class="btn main" id="go">${ico('mirror')}Создать зеркало</button>`;
     bind();
   };
@@ -7223,11 +7676,12 @@ function wizard(){
         if(!t&&tg?.readTextFromClipboard)t=await new Promise(r=>tg.readTextFromClipboard(r));
         if(t){i.value=t.trim();i.oninput();hap('medium')}else toast('Не удалось прочитать буфер — вставьте вручную','err')};
       $('#nx').onclick=()=>{W.step=3;hap('medium');draw()};if(W.token)checkTk();}
-    if(W.step===3){bindMarkup(()=>W.markup,v=>W.markup=v);$('#go').onclick=submit}
+    if(W.step===3){bindPhoto(W.photo,()=>{$('#nx').disabled=!(W.photo.mode==='none'||(W.photo.mode==='custom'&&W.photo.b64))});$('#nx').onclick=()=>{W.step=4;hap('medium');draw()}}
+    if(W.step===4){bindMarkup(()=>W.markup,v=>W.markup=v);$('#go').onclick=submit}
   };
   const submit=async()=>{
     if(W.busy)return;W.busy=true;const g=$('#go');g.disabled=true;g.innerHTML=`<i class="spin" style="border-top-color:#0b0a14"></i>Запускаем бота…`;
-    try{const r=await api('create',{name:W.name,token:W.token.trim(),markup:W.markup});hap('heavy');confetti();note('success');
+    try{const r=await api('create',{name:W.name,token:W.token.trim(),markup:W.markup,photo_mode:W.photo.mode,photo:W.photo.b64});hap('heavy');confetti();note('success');
       sbody().innerHTML=`<div class="done"><div class="ok"><svg class="i"><use href="#i-check"/></svg></div><h2>Зеркало запущено!</h2>
         <p class="lead"><b style="color:#fff">@${esc(r.username)}</b> уже работает с наценкой <b style="color:var(--g)">+${fmt(r.markup)}%</b>. Каждая продажа принесёт вам доход.</p>
         <div class="btns"><button class="btn main" id="op">${ico('ext')}Открыть бота</button><button class="btn ghost" id="dn">Готово</button></div></div>`;
@@ -7250,6 +7704,10 @@ document.addEventListener('click',async e=>{
     let v=m.markup;openSheet(`<h2>Наценка · ${esc(m.name)}</h2><p class="lead">Новые цены применятся сразу после сохранения.</p>${markupBlock(v)}<button class="btn main" id="sv">Сохранить</button>`);
     bindMarkup(()=>v,x=>v=x);
     $('#sv').onclick=async()=>{const b=$('#sv');b.disabled=true;try{await api('set_markup',{id:m.id,markup:v});closeSheet();toast('Наценка обновлена');load()}catch(er){b.disabled=false;toast(er.message,'err')}}}
+  else if(act==='photo'&&m){
+    const P={mode:'',b64:''};openSheet(`<h2>Фото · ${esc(m.name)}</h2><p class="lead">Сейчас: <b style="color:#fff">${{custom:'своё фото',none:'без фото',default:'стандартное'}[m.photo]||'стандартное'}</b>. Выберите новое.</p>${photoBlock(P)}<button class="btn main" id="sv" disabled>Сохранить</button>`);
+    bindPhoto(P,()=>{$('#sv').disabled=!(P.mode==='none'||(P.mode==='custom'&&P.b64))});
+    $('#sv').onclick=async()=>{const b=$('#sv');b.disabled=true;try{await api('set_photo',{id:m.id,photo_mode:P.mode,photo:P.b64});closeSheet();toast('Фото обновлено');load()}catch(er){b.disabled=false;toast(er.message,'err')}}}
   else if(act==='del'&&m){hap('medium');
     openSheet(`<h2>Удалить зеркало?</h2><p class="lead"><b style="color:#fff">${esc(m.name)}</b>${m.username?' (@'+esc(m.username)+')':''} остановится и пропадёт из списка. Заработанный баланс сохранится на вашем счёте.</p>
       <div class="btns"><button class="btn danger" id="yes">${ico('trash')}Удалить навсегда</button><button class="btn ghost" id="no">Отмена</button></div>`);
